@@ -1,0 +1,35 @@
+name: CPU package checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: conda-incubator/setup-miniconda@fc2d68f6413eb2d87b895e92f8584b5b94a10167 # v3
+        with:
+          activate-environment: isaac6
+          python-version: "3.12"
+          auto-activate-base: false
+          channels: conda-forge
+          conda-remove-defaults: true
+      - name: Install CPU package and tools in isaac6
+        run: |
+          conda run -n isaac6 python -m pip install 'setuptools>=81,<82' 'wheel>=0.48,<0.49'
+          conda run -n isaac6 python -m pip install --no-build-isolation -c constraints-tested.txt -e '.[dev]'
+      - name: Test and inspect
+        run: |
+          conda run -n isaac6 python -m pytest -q
+          conda run -n isaac6 python -m ruff check .
+          conda run -n isaac6 python -m ruff format --check .
+          conda run -n isaac6 wholebody-qp-inspect --help
+          conda run -n isaac6 g2-door-qp-verify --help
+          conda run -n isaac6 python -m pip check
+      - name: Build wheel and source distribution
+        run: conda run -n isaac6 python -m build --no-isolation

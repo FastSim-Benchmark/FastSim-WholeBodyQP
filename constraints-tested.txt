@@ -1,0 +1,12 @@
+# Tested direct numerical/build dependencies; not a complete transitive lock.
+pin==4.1.0
+coal==3.0.3
+pin-pink==3.3.0
+osqp==1.0.5
+numpy==2.3.1
+scipy==1.17.0
+pytest==9.1.1
+ruff==0.16.4
+build==1.5.0
+setuptools==81.0.0
+wheel==0.48.0

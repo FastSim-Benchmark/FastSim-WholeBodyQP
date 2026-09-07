@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=81,<82", "wheel>=0.48,<0.49"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fastsim-wholebody-qp"
+version = "0.1.0"
+description = "CPU whole-body velocity QP with moving-obstacle avoidance and axial grasp tasks"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+dependencies = [
+  "pin>=4.1,<4.2",
+  "coal>=3.0.3,<3.1",
+  "pin-pink>=3.3,<3.4",
+  "osqp>=1.0.5,<1.1",
+  "numpy>=2.3.1,<2.4",
+  "scipy>=1.17,<1.18",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.1,<10", "ruff>=0.16,<0.17", "build>=1.2,<2"]
+recording = ["imageio>=2.37,<3", "matplotlib>=3.10,<4"]
+
+[project.urls]
+Repository = "https://github.com/FastSim-Benchmark/FastSim-WholeBodyQP"
+Issues = "https://github.com/FastSim-Benchmark/FastSim-WholeBodyQP/issues"
+
+[project.scripts]
+wholebody-qp-inspect = "fastsim_wholebody_qp.cli:main"
+g2-door-qp = "fastsim_wholebody_qp.examples.g2_door.run_isaac:main"
+g2-door-qp-verify = "fastsim_wholebody_qp.examples.g2_door.verify_run:main"
+g2-door-qp-audit = "fastsim_wholebody_qp.examples.g2_door.audit_clearance:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"fastsim_wholebody_qp.examples.g2_door" = ["initial_joints.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+ignore = ["E501"]

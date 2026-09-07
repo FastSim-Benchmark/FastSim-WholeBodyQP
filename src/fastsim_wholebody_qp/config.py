@@ -1,0 +1,52 @@
+"""Explicit joint preferences and collision-pair policies."""
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class JointMotion:
+    """Velocity cap, motion cost and acceleration *smoothing* scale in SI units."""
+
+    speed_limit: float = 0.7
+    weight: float = 0.02
+    acceleration_scale: float = 2.0
+
+    def __post_init__(self):
+        for name in ("speed_limit", "weight", "acceleration_scale"):
+            value = getattr(self, name)
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be positive and finite")
+
+
+@dataclass(frozen=True)
+class CollisionPolicy:
+    """Explicit frame-pair exclusions; unspecified pairs are always considered.
+
+    Include a same-frame pair to exclude two geometries attached to that frame.
+    Exclusions must be justified by robot geometry, not by the current distance.
+    """
+
+    excluded_frame_pairs: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class SolverConfig:
+    dt: float = 0.01
+    safe_distance: float = 0.015
+    activation_distance: float = 0.10
+    distance_gain: float = 4.0
+    default_motion: JointMotion = field(default_factory=JointMotion)
+    joint_motion: dict[str, JointMotion] = field(default_factory=dict)
+    collision_policy: CollisionPolicy = field(default_factory=CollisionPolicy)
+
+    def __post_init__(self):
+        for name in ("dt", "safe_distance", "activation_distance", "distance_gain"):
+            value = getattr(self, name)
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be positive and finite")
+        if self.activation_distance <= self.safe_distance:
+            raise ValueError("activation_distance must exceed safe_distance")
+        if self.dt * self.distance_gain > 1.0:
+            raise ValueError("dt * distance_gain must not exceed one")
