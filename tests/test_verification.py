@@ -41,6 +41,31 @@ def test_physical_evidence_accepts_completed_run():
     assert evaluate(report, trace)["passed"]
 
 
+def test_measured_angle_ends_without_dwell_or_secondary_goal_gate():
+    report, trace = completed_run()
+    trace.pop()  # Only one terminal sample, no one-second dwell.
+    report["settings"].update(
+        completion="measured_door_angle",
+        angle_tolerance_rad=0.005,
+        secondary_ee=[1.0, 0.0, 1.0],
+    )
+    trace[-1].update(door_goal_reached=True, assist_position=[0.5, 0.0, 1.0])
+    result = evaluate(report, trace)
+    assert result["passed"]
+    assert result["metrics"]["secondary_ee_error_m"] == 0.5
+    assert not result["metrics"]["secondary_ee_reached_3cm"]
+    trace[-1]["angle"] = -0.7
+    assert not evaluate(report, trace)["passed"]
+
+
+def test_measured_goal_flag_is_required_for_new_completion_mode():
+    report, trace = completed_run()
+    report["settings"].update(
+        completion="measured_door_angle", angle_tolerance_rad=0.005
+    )
+    assert not evaluate(report, trace)["passed"]
+
+
 @pytest.mark.parametrize(
     "fault", ["wrong_angle", "slipped_grasp", "arm_hit_door", "timeout", "missing_dofs"]
 )

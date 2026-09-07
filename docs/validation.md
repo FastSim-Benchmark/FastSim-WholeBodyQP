@@ -20,8 +20,11 @@ and meshes are not recursively content-hashed.
 ## Acceptance criteria
 
 The physics step is 1/240 s; the controller runs every second physics step.
-Camera recording is 15 fps. The verifier requires a final angle within 1 degree,
-at least 0.99 s of recorded hold, pre-grasp error below 3 mm / 0.025 rad, acquired
+Camera recording is 15 fps. Version 0.2 finishes when the measured angle enters
+the configured 0.005 rad goal tolerance; it requires no additional hold or
+secondary-EE completion. Historical 0.1 reports retain their original 1-degree
+and 0.99-second hold checks. Other requirements include pre-grasp error below
+3 mm / 0.025 rad, acquired
 bilateral pad contact and bilateral contact for at least 80% of opening samples.
 Fixed mode permits at most 10 mm / 0.10 rad of grasp drift. Axial mode checks
 actual contact-center error below 10 mm and tilt within the configured cone
@@ -69,6 +72,50 @@ provenance and raw recordings using the README commands.
 The final run's 2,337 states also passed the offline mesh audit against 30
 arm/gripper visual meshes (263,843 triangles), with zero detected surface
 intersections against the separate door parts. This remains sampled evidence.
+
+## Optional secondary EE, version 0.2
+
+All 52 numerical/API/verifier tests passed with G2 assets. The synthetic two-arm
+regression holds the same secondary goal throughout: the hand slows below
+1 mm/s near a stationary panel's safety boundary, then resumes when only the
+measured obstacle geometry rotates away. There is no angle gate or release flag.
+Omitting point tasks produces the same result as an explicitly empty task list.
+
+A fresh single-hand run (`single-ee-v02`) with the moving obstacle and base
+weight 30 passed all 16 physical checks: 49.7167 degrees for a 50-degree target,
+14.969 mm minimum intruder clearance, 2.580 mm maximum grasp-center error and
+zero measured unintended door/intruder contact. Its solver median/P95 was
+6.651/9.976 ms. This separately checks the retained simple mode.
+
+The physical `secondary-ee-03` run used one constant world target `[0.88, 0.18,
+1.4]`, secondary weight 6, base weight 3, opening lookahead 0.008 rad and a
+70-degree door target. It passed all 14 door-motion checks:
+
+| Measurement | Optional secondary EE |
+| --- | ---: |
+| Measured opening / target | 69.7246 / 70 deg |
+| Minimum sampled modeled clearance | 10.861 mm |
+| Maximum measured unintended door contact | 0 N |
+| Maximum actual grasp-center error | 4.410 mm |
+| Base peak translation / traveled distance | 48.06 / 70.62 cm |
+| Solver time median / P95 | 8.489 / 13.049 ms |
+| Controller preparation median / P95 | 12.868 / 18.416 ms |
+| Final secondary position error | **163.36 mm — target not reached** |
+
+The final secondary tool was `[0.823828, 0.333398, 1.399986]` m, still 6.17 mm
+outside the example's interior half-space. This demonstrates door completion
+with a simultaneous constrained secondary objective, **not successful reaching
+inside**. The example has a panel and handle assembly but no door jamb; this is
+not an arbitrary doorway acceptance test. A local weighted QP can stall, and
+door-angle completion can occur before the secondary target is reached.
+Clearance/contact statistics are sampled evidence, not a continuous certificate.
+
+Reproduce with the README command, omitting `--obstacle` and adding:
+
+```text
+--secondary-ee 0.88 0.18 1.4 --secondary-weight 6 --base-weight 3
+--opening-lookahead-rad 0.008 --angle 70 --steps 14400
+```
 
 ## Prototype evidence, 2026-09-07
 

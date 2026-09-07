@@ -10,8 +10,8 @@ hinge axis. One QP is solved per state update; there is no MPC horizon.
 
 The repository owns the solver and a complete G2 physical door example. The
 library has no FastSim, UniRoboSim, Isaac, cuRobo or Lula runtime dependency.
-It is ready to be called by a future solver adapter; automatic registration in
-those frameworks is not part of version 0.1.0.
+Mission's optional `wholebody_qp` adapter lives in FastSim-Plugins. It registers
+beside cuRobo and Lula without adding a framework dependency to this library.
 
 ## Install and test
 
@@ -68,6 +68,26 @@ optimization variables: higher positive weights discourage their use, without
 setting their speeds to zero. See [API](docs/api.md) for contact permissions,
 arc targets, axial freedom, collision exclusions and execution ownership.
 
+## Optional second EE target
+
+The single-hand API is unchanged. Add a `PointTarget` to the same QP when another
+hand should reach a position. Both hands and the base retain collision constraints:
+
+```python
+from fastsim_wholebody_qp import PointTarget
+
+secondary = PointTarget("left_gripper_center", np.array([0.95, 0.1, 1.2]), weight=2.0)
+result = solver.step(q, grasp_target, obstacles, point_tasks=(secondary,))
+# Omit point_tasks for the original simple single-hand version.
+```
+
+The second tool's orientation is free. Current collision distances and relative
+obstacle velocities limit its approach speed; no door-angle gates, wait timers or
+staging waypoints are encoded. This is a local controller and can stop at local
+minima. A target behind a door is not necessarily reachable by the time it opens.
+`RevoluteMotion` separately completes from the measured door joint angle, never
+from an EE target or a predicted state.
+
 ## Physical G2 door opening
 
 Provide an existing asset directory containing
@@ -98,6 +118,10 @@ arbitrary SO(3) motion or guarantee no physical slip.
 Options: omit `--obstacle` for door only; `--grasp-mode fixed` tracks full
 door-relative orientation; `--base-weight 1` makes base movement cheaper;
 `--angle 50` sets the goal; `--steps 7200` sets a 30-second simulated budget.
+`--secondary-ee X Y Z` adds a world-space left-tool position objective and
+`--secondary-weight 2` sets its weight; omit them for the original single-hand
+mode. `--opening-lookahead-rad 0.015` adjusts the opening reference advance.
+Both modes finish on the measured door angle; the second EE error is diagnostic.
 Use a fresh output directory. `--probe --steps 240` checks initialization only.
 The explicit `--obstacle --ablation-no-avoidance` negative control disables
 avoidance, stops on contact/penetration and should return nonzero; verify it

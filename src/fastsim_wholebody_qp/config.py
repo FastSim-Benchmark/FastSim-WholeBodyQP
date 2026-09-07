@@ -37,11 +37,17 @@ class SolverConfig:
     safe_distance: float = 0.015
     activation_distance: float = 0.10
     distance_gain: float = 4.0
+    max_iterations: int = 1500
     default_motion: JointMotion = field(default_factory=JointMotion)
     joint_motion: dict[str, JointMotion] = field(default_factory=dict)
     collision_policy: CollisionPolicy = field(default_factory=CollisionPolicy)
 
     def __post_init__(self):
+        if (
+            type(self.max_iterations) is not int
+            or not 1 <= self.max_iterations <= 100000
+        ):
+            raise ValueError("max_iterations must be an integer in [1, 100000]")
         for name in ("dt", "safe_distance", "activation_distance", "distance_gain"):
             value = getattr(self, name)
             if not np.isfinite(value) or value <= 0:

@@ -64,7 +64,13 @@ class G2DoorQP(WholeBodyQP):
     """G2 door-task adapter: enabled weighted base and physical gripper stages."""
 
     def __init__(
-        self, robot, obstacle_count, dt=0.01, base_weight=30.0, safe_distance=0.015
+        self,
+        robot,
+        obstacle_count,
+        dt=0.01,
+        base_weight=30.0,
+        safe_distance=0.015,
+        max_iterations=1500,
     ):
         if not np.isfinite(base_weight) or base_weight <= 0:
             raise ValueError("base_weight must be positive and finite")
@@ -86,16 +92,20 @@ class G2DoorQP(WholeBodyQP):
             config=SolverConfig(
                 dt=dt,
                 safe_distance=safe_distance,
+                max_iterations=max_iterations,
                 joint_motion=motion,
                 collision_policy=collision_policy(robot),
             ),
         )
 
-    def step(self, q, target, obstacles, gripper_target=0.0, avoid=True):
+    def step(
+        self, q, target, obstacles, gripper_target=0.0, avoid=True, *, point_tasks=()
+    ):
         return super().step(
             q,
             target,
             obstacles,
+            point_tasks=point_tasks,
             joint_targets={
                 RIGHT_GRIPPER: gripper_target,
                 LEFT_GRIPPER: 0.0,

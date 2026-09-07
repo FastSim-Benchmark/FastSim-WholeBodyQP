@@ -8,8 +8,8 @@
 速度 QP，没有 MPC 预测时域。
 
 本仓库负责求解器及完整的 G2 实体开门示例。核心不依赖 FastSim、UniRoboSim、
-Isaac、cuRobo 或 Lula，可通过公开 API 接入后续求解器适配层；0.1.0 尚未在这些
-框架中自动注册。
+Isaac、cuRobo 或 Lula。Mission 的可选 `wholebody_qp` 适配器位于 FastSim-Plugins，
+与 cuRobo、Lula 并列，不让本库反向依赖这些框架。
 
 ## 安装与测试
 
@@ -62,6 +62,27 @@ q_next = pin.integrate(robot.model, q, result.velocity * solver.dt)
 示例关节名和工具帧必须与输入 URDF 一致。底盘坐标始终参与优化；增大正权重会降低
 使用偏好，不会把速度限制设为零。[API 文档](docs/api.zh-CN.md)说明接触白名单、
 圆弧、绕轴自由度、自碰撞排除和执行职责。
+
+## 可选的第二 EE 目标
+
+单手接口保持不变，需要另一只手追踪位置时，向同一个 QP 添加 `PointTarget`。
+双手与底盘仍受全部碰撞约束：
+
+```python
+from fastsim_wholebody_qp import PointTarget
+
+secondary = PointTarget("left_gripper_center", np.array([0.95, 0.1, 1.2]), weight=2.0)
+result = solver.step(q, grasp_target, obstacles, point_tasks=(secondary,))
+# 省略 point_tasks，即原来的简单单手版。
+```
+
+第二工具的朝向自由。实测碰撞距离和障碍物相对速度限制靠近速度，不编写门角度阈值、
+等待计时器或绕行中间点。这是局部控制器，可能停在局部极小值；门后目标不保证在门
+打开时已经可达。`RevoluteMotion` 只根据实测门关节角度判断完成，不根据 EE 或预测状态。
+
+G2 CLI 的 `--secondary-ee X Y Z` 添加世界坐标下的左工具位置目标，
+`--secondary-weight 2` 设置权重；省略即单手版。`--opening-lookahead-rad 0.015`
+控制开门目标超前量。两种模式都在实测门角度达标时结束，第二 EE 误差仅作为诊断输出。
 
 ## G2 实体开门
 

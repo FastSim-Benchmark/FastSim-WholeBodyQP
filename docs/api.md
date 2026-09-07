@@ -124,3 +124,23 @@ For the G2-specific frame and gripper-bound inventory, run:
 conda run -n isaac6 python -m fastsim_wholebody_qp.examples.g2_door.inspect_model \
   --asset-root "$G2_ASSET_ROOT"
 ```
+
+## Secondary EE and measured-angle execution
+
+`step(..., point_tasks=(PointTarget(frame, point, weight=2.0), ...))` adds
+orientation-free tool-point objectives to the original single-hand QP. `point`
+and optional `velocity` are world values; `local_point` is tool-local (default
+zero). `gain` defaults to 4. Tasks must use distinct secondary frames. Motion,
+posture and primary/secondary tasks are weighted costs, while collision and
+joint inequalities cover every modeled body. No task-specific collision
+exclusion or gate is added. Omitted/empty `point_tasks` reproduces single-hand
+behavior. `max_iterations` configures a positive bounded OSQP iteration budget;
+raising it does not relax acceptance residuals or accept inaccurate solutions.
+
+`RevoluteMotion(start_angle, target_angle, tolerance=0.005, lookahead=0.015)`
+requires unwrapped physical joint angles. `update(measured_angle, timestamp)`
+rejects non-finite/repeated/backwards observations and returns an angular
+lookahead target. `done` is latched from measured angle reaching/crossing the
+goal in the requested direction. It is independent of optional secondary tasks.
+The caller retains timeout, command execution, cancellation and physical contact
+ownership. G2 logging reports secondary EE error separately from door completion.

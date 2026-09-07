@@ -18,7 +18,10 @@ def main():
     parser.add_argument("--grasp-mode", choices=("axial", "fixed"), default="axial")
     parser.add_argument("--grasp-tilt-deg", type=float, default=15.0)
     parser.add_argument("--angle", type=float, default=50.0)
+    parser.add_argument("--opening-lookahead-rad", type=float, default=0.015)
     parser.add_argument("--obstacle", action="store_true")
+    parser.add_argument("--secondary-ee", type=float, nargs=3, metavar=("X", "Y", "Z"))
+    parser.add_argument("--secondary-weight", type=float, default=2.0)
     parser.add_argument("--ablation-no-avoidance", action="store_true")
     parser.add_argument(
         "--camera-view", choices=("front", "handle", "right"), default="handle"
@@ -28,6 +31,13 @@ def main():
         parser.error("steps must be positive and angle must be in [1, 90] degrees")
     if not 0.0 < args.grasp_tilt_deg < 90.0:
         parser.error("grasp-tilt-deg must be between zero and 90 degrees")
+    if not 0.0 < args.opening_lookahead_rad <= 0.05:
+        parser.error("opening-lookahead-rad must be in (0, 0.05]")
+    if args.secondary_ee is not None and not (
+        all(abs(value) < float("inf") for value in args.secondary_ee)
+        and 0 < args.secondary_weight < float("inf")
+    ):
+        parser.error("secondary-ee must be finite and secondary-weight positive")
     if args.ablation_no_avoidance and not args.obstacle:
         parser.error("the no-avoidance ablation requires --obstacle")
     if not args.asset_root.is_dir():
@@ -62,7 +72,7 @@ def main():
     from isaaclab.sensors import Camera, CameraCfg, ContactSensor, ContactSensorCfg
     from pxr import Gf, PhysxSchema, UsdGeom, UsdPhysics
 
-    from fastsim_wholebody_qp import Obstacle
+    from fastsim_wholebody_qp import Obstacle, PointTarget, RevoluteMotion
 
     from .preset import URDF_RELATIVE, USD_RELATIVE, G2DoorQP, create_robot
     from .scene import (
@@ -273,7 +283,11 @@ def main():
         print("ROBOT_BODIES", robot.body_names, flush=True)
         dt = sim.get_physics_dt()
         solver = G2DoorQP(
-            model, 5 if args.obstacle else 4, dt=2 * dt, base_weight=args.base_weight
+            model,
+            5 if args.obstacle else 4,
+            dt=2 * dt,
+            base_weight=args.base_weight,
+            max_iterations=10000 if args.secondary_ee is not None else 1500,
         )
         phase = "settle"
         phase_start = 0.0
@@ -314,6 +328,8 @@ def main():
         command_q = model.q0.copy()
         rendered_phase = None
         grasp_acquired = False
+        door_motion = None
+        secondary = None
         open_time = None
         alignment = {}
         for step in range(args.steps):
@@ -387,6 +403,17 @@ def main():
                 if phase == "grasp" and time - phase_start > 2.0 and grasp_acquired:
                     phase, phase_start = "open", time
                     open_time = time
+                    door_motion = RevoluteMotion(
+                        angle,
+                        -np.deg2rad(args.angle),
+                        lookahead=args.opening_lookahead_rad,
+                    )
+                    if args.secondary_ee is not None:
+                        secondary = PointTarget(
+                            "left_gripper_center",
+                            np.asarray(args.secondary_ee),
+                            weight=args.secondary_weight,
+                        )
                     grasp_reference = dpose.inverse() * current
                     print(
                         "PHASE",
@@ -399,10 +426,14 @@ def main():
                 if phase == "settle":
                     target = current
                 elif phase == "open":
-                    lookahead = 0.015 * min(1.0, (time - phase_start) / 0.8)
-                    desired_angle = max(-np.deg2rad(args.angle), angle - lookahead)
+                    door_motion.lookahead = max(
+                        1e-6,
+                        args.opening_lookahead_rad
+                        * min(1.0, (time - phase_start) / 0.8),
+                    )
+                    desired_angle = door_motion.update(angle, time)
                     target = grasp_pose(desired_angle)
-                    if angle <= -np.deg2rad(args.angle) + 0.015:
+                    if door_motion.done:
                         phase, phase_start = "hold", time
                         print(
                             "PHASE",
@@ -438,7 +469,12 @@ def main():
                         )
                     )
                 result = solver.step(
-                    q, target, obstacles, grip, avoid=not args.ablation_no_avoidance
+                    q,
+                    target,
+                    obstacles,
+                    grip,
+                    avoid=not args.ablation_no_avoidance,
+                    point_tasks=() if secondary is None else (secondary,),
                 )
                 if result.velocity is None:
                     fail = {
@@ -508,6 +544,19 @@ def main():
                         "time": time,
                         "phase": phase,
                         "angle": angle,
+                        "door_goal_reached": door_motion is not None
+                        and door_motion.done,
+                        "assist_position": model.pose(
+                            "left_gripper_center"
+                        ).translation.tolist(),
+                        "assist_target": None
+                        if secondary is None
+                        else secondary.point.tolist(),
+                        "assist_depth": None
+                        if secondary is None
+                        else float(
+                            model.pose("left_gripper_center").translation[0] - HINGE[0]
+                        ),
                         "door_pose": raw_pose.tolist(),
                         "tool_error": error.tolist(),
                         "grasp_drift": relative_error,
@@ -592,12 +641,12 @@ def main():
                         args.output / f"{phase}.png", rgb[0].cpu().numpy()[..., :3]
                     )
                     rendered_phase = phase
-            if phase == "hold" and time - phase_start > 1.0:
+            if door_motion is not None and door_motion.done:
                 break
         if (
             not args.probe
             and fail is None
-            and (phase != "hold" or time - phase_start <= 1.0)
+            and (door_motion is None or not door_motion.done)
         ):
             fail = {"step": step, "phase": phase, "status": "step_budget_exhausted"}
         writer.stdin.close()
@@ -650,7 +699,12 @@ def main():
                 "obstacle": args.obstacle,
                 "avoidance": not args.ablation_no_avoidance,
                 "angle_deg": args.angle,
+                "opening_lookahead_rad": args.opening_lookahead_rad,
                 "camera_view": args.camera_view,
+                "secondary_ee": args.secondary_ee,
+                "secondary_weight": args.secondary_weight,
+                "completion": "measured_door_angle",
+                "angle_tolerance_rad": 0.005,
             },
             "self_pairs": len(solver.self_pairs),
             "base_coordinates": [

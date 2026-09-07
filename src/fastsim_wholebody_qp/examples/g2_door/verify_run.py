@@ -72,6 +72,18 @@ def evaluate(report, trace, expect_collision=False):
             [row["controller_ms"] for row in trace], [50, 95, 99]
         ).tolist(),
     }
+    secondary_target = report["settings"].get("secondary_ee")
+    if secondary_target is not None:
+        secondary_position = trace[-1].get("assist_position")
+        if secondary_position is None:
+            return {"passed": False, "checks": {"secondary_ee_observed": False}}
+        metrics["secondary_ee_final_position_m"] = secondary_position
+        metrics["secondary_ee_target_m"] = secondary_target
+        metrics["secondary_ee_error_m"] = float(
+            np.linalg.norm(np.asarray(secondary_position) - secondary_target)
+        )
+        # This is diagnostic; the Motion's only goal is the measured door angle.
+        metrics["secondary_ee_reached_3cm"] = metrics["secondary_ee_error_m"] <= 0.03
     if axial:
         metrics.update(
             grasp_center_error_max_m=max(center_errors, default=None),
@@ -125,6 +137,13 @@ def evaluate(report, trace, expect_collision=False):
             "all_effective_dofs": all(len(row["velocity"]) == 35 for row in trace),
             "qp_hard_constraints": max(row["residual"] for row in trace) <= 1e-4,
         }
+        if report["settings"].get("completion") == "measured_door_angle":
+            del checks["finished_hold"]
+            checks["measured_angle_completion"] = (
+                trace[-1].get("door_goal_reached") is True
+                and np.deg2rad(target - angle)
+                <= report["settings"]["angle_tolerance_rad"]
+            )
         if report["settings"]["obstacle"]:
             checks["obstacle_enters_avoidance_zone"] = (
                 metrics["obstacle_clearance_min_m"] < 0.06

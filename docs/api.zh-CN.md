@@ -102,3 +102,18 @@ G2 专用工具帧和夹爪几何边界清单可这样查看：
 conda run -n isaac6 python -m fastsim_wholebody_qp.examples.g2_door.inspect_model \
   --asset-root "$G2_ASSET_ROOT"
 ```
+
+## 第二 EE 与实测角度执行
+
+`step(..., point_tasks=(PointTarget(frame, point, weight=2.0), ...))` 向原单手 QP
+增加朝向自由的工具点目标。`point` 和可选 `velocity` 使用世界坐标，`local_point`
+使用工具局部坐标，默认零；`gain` 默认 4。各目标必须使用不同的第二工具帧。
+运动、姿态、主副任务均为加权代价，碰撞和关节不等式覆盖完整模型，不为副任务新增
+碰撞豁免或门角度开关。省略或传空 `point_tasks` 保持单手行为。
+`max_iterations` 设置有界正整数 OSQP 迭代预算，增加预算不会放宽残差或接受不精确解。
+
+`RevoluteMotion(start_angle, target_angle, tolerance=0.005, lookahead=0.015)`
+使用未折返的物理关节角度。`update(measured_angle, timestamp)` 拒绝非有限值、重复
+或回退的时间戳，返回角度超前目标；`done` 只在实测角度沿目标方向达到或越过目标时
+置为真，与可选第二任务无关。调用方仍负责超时、实际指令、取消和物理接触。G2 日志
+将第二 EE 误差与门完成条件分别报告。

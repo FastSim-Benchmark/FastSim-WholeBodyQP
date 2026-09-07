@@ -16,6 +16,7 @@ from scipy import sparse
 from .config import SolverConfig
 from .grasp import AxialGraspTarget
 from .model import RobotModel, distance, valid_pose
+from .tasks import PointTarget
 
 
 @dataclass
@@ -140,7 +141,7 @@ class WholeBodyQP:
             verbose=False,
             eps_abs=1e-5,
             eps_rel=1e-5,
-            max_iter=1500,
+            max_iter=config.max_iterations,
             warm_starting=True,
             polishing=False,
         )
@@ -189,11 +190,14 @@ class WholeBodyQP:
         self.previous[:] = 0.0
         self.solver.warm_start(x=np.zeros(self.n), y=np.zeros(self.max_rows))
 
-    def step(self, q, target, obstacles, *, joint_targets=None, avoid=True):
+    def step(
+        self, q, target, obstacles, *, point_tasks=(), joint_targets=None, avoid=True
+    ):
         """Return velocity or an explicit rejection; never applies a command.
 
         joint_targets maps scalar independent joints to position targets. None
         requests zero velocity for a contact-held joint. It does not apply force.
+        point_tasks adds simultaneous orientation-free tasks on other frames.
         Avoidance can be disabled explicitly for simulation negative controls.
         """
         if len(obstacles) != self.obstacle_count:
@@ -201,6 +205,12 @@ class WholeBodyQP:
                 "Obstacle layout changed; construct a new solver explicitly"
             )
         q = self.robot.validate_configuration(q)
+        point_tasks = tuple(point_tasks)
+        frames = [task.frame for task in point_tasks if isinstance(task, PointTarget)]
+        if len(frames) != len(point_tasks):
+            raise TypeError("point_tasks must contain PointTarget values")
+        if len(frames) != len(set(frames)) or self.robot.tool_frame in frames:
+            raise ValueError("Point tasks must use distinct secondary frames")
         if not isinstance(target, AxialGraspTarget):
             if not valid_pose(target):
                 raise ValueError(
@@ -242,6 +252,10 @@ class WholeBodyQP:
         problem = pink.build_ik(config, tasks, self.dt, limits=[])
         p = np.asarray(problem.P) + self.regularizer
         c = np.asarray(problem.q) / self.dt
+        for task in point_tasks:
+            task_p, task_c = task.objective(robot)
+            p += task_p
+            c += task_c
         if axial_grasp:
             tool_pose = robot.pose(robot.tool_frame)
             tool_jacobian = pin.getFrameJacobian(
