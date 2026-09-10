@@ -20,6 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+gpu = ["warp-lang>=1.13,<1.14"]
 dev = ["pytest>=9.1,<10", "ruff>=0.16,<0.17", "build>=1.2,<2"]
 recording = ["imageio>=2.37,<3", "matplotlib>=3.10,<4"]
 

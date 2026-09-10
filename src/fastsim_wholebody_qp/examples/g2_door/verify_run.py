@@ -2,9 +2,13 @@
 
 import argparse
 import json
+from itertools import groupby
 from pathlib import Path
 
 import numpy as np
+
+from .framed_scene import FramedDoor
+from .handoff import POLICY, PULL_JOINT, PUSH_CONTACT_THRESHOLD_N, PUSH_FRAMES
 
 PADS = ("gripper_r_left_support_link", "gripper_r_right_support_link")
 
@@ -12,7 +16,13 @@ PADS = ("gripper_r_left_support_link", "gripper_r_right_support_link")
 def evaluate(report, trace, expect_collision=False):
     if not trace:
         return {"passed": False, "checks": {"recorded_control_samples": False}}
-    opening = [row for row in trace if row["phase"] in ("open", "hold")]
+    handoff = report["settings"].get("handoff") is not None
+    pads = FramedDoor.pull_frames if handoff else PADS
+    opening = [
+        row
+        for row in trace
+        if row["phase"] in (("pull", "contact") if handoff else ("open", "hold"))
+    ]
     hold = [row for row in trace if row["phase"] == "hold"]
     grasp = [row for row in trace if row["phase"] == "grasp"]
     minimum = min(row["min_distance"] for row in trace)
@@ -21,10 +31,21 @@ def evaluate(report, trace, expect_collision=False):
         force
         for row in trace
         for name, force in row["door_contact_forces"].items()
-        if name not in PADS
+        if name
+        not in (
+            (
+                (PUSH_FRAMES | set(pads))
+                if row["phase"] in ("contact", "release")
+                else PUSH_FRAMES
+                if row["phase"] == "push"
+                else set(pads)
+            )
+            if handoff
+            else set(pads)
+        )
     )
     both_contact = [
-        all(row["door_contact_forces"][pad] > 1.0 for pad in PADS) for row in opening
+        all(row["door_contact_forces"][pad] > 1.0 for pad in pads) for row in opening
     ]
     translation_drift = [np.linalg.norm(row["grasp_drift"][:3]) for row in opening]
     rotation_drift = [np.linalg.norm(row["grasp_drift"][3:]) for row in opening]
@@ -38,7 +59,7 @@ def evaluate(report, trace, expect_collision=False):
         (error for row in trace for error in row["model_alignment_m"].values()),
         default=np.inf,
     )
-    angle = -np.rad2deg(trace[-1]["angle"])
+    angle = (1 if handoff else -1) * np.rad2deg(trace[-1]["angle"])
     target = report["settings"]["angle_deg"]
     left_joints = [name for name in trace[0]["joints"] if "arm_l_joint" in name]
     left_excursion = max(
@@ -122,7 +143,7 @@ def evaluate(report, trace, expect_collision=False):
             and np.linalg.norm(grasp[0]["tool_error"][:3]) < 0.003
             and np.linalg.norm(grasp[0]["tool_error"][3:]) < 0.025,
             "both_pads_acquired_contact": any(
-                all(row["door_contact_forces"][pad] > 1.0 for pad in PADS)
+                all(row["door_contact_forces"][pad] > 1.0 for pad in pads)
                 for row in grasp
             ),
             "stable_grasp": bool(opening)
@@ -156,6 +177,100 @@ def evaluate(report, trace, expect_collision=False):
                 bool(opening)
                 and max(tilts)
                 <= np.deg2rad(report["settings"]["grasp_tilt_deg"]) + 0.01
+            )
+        if handoff:
+            scene = FramedDoor()
+            checks["handoff_roles"] = (
+                report["settings"].get("pull_hand") == "right"
+                and report["settings"].get("push_hand") == "left"
+            )
+            expected_geometry = [
+                {
+                    "name": p.name,
+                    "size": list(p.dimensions),
+                    "position": (scene.hinge + p.position).tolist(),
+                }
+                for p in scene.frame_parts
+            ]
+            checks["frame_geometry"] = (
+                report.get("frame_geometry") == expected_geometry
+                and report["settings"].get("door_frame") is True
+            )
+            frame_names = {p.name for p in scene.frame_parts}
+            frame_observed = all(
+                frame_names <= row.get("frame_contact_forces", {}).keys()
+                and frame_names <= row.get("distances", {}).keys()
+                for row in trace
+            )
+            checks["frame_observed"] = frame_observed
+            checks["no_frame_contact"] = frame_observed and all(
+                row["frame_contact_forces"][name] <= 1.0
+                for row in trace
+                for name in frame_names
+            )
+            checks["frame_clearance"] = frame_observed and all(
+                row["distances"][name] >= 0.010 for row in trace for name in frame_names
+            )
+            if frame_observed:
+                metrics["frame_clearance_min_m"] = min(
+                    row["distances"][name] for row in trace for name in frame_names
+                )
+                metrics["frame_contact_max_N"] = max(
+                    row["frame_contact_forces"][name]
+                    for row in trace
+                    for name in frame_names
+                )
+            phases = [row["phase"] for row in trace]
+            ordered = [phase for phase, _ in groupby(phases)]
+            checks["handoff_policy"] = (
+                report["settings"].get("handoff_policy") == POLICY
+            )
+            expected = ["pull", "contact", "release", "push"]
+            checks["handoff_stage_order"] = [
+                p for p in ordered if p in expected
+            ] == expected
+            release = [row for row in trace if row["phase"] == "release"]
+            push = [row for row in trace if row["phase"] == "push"]
+            contact = [row for row in trace if row["phase"] == "contact"]
+            position = contact[0].get("handoff_push_position") if contact else None
+            checks["shallow_insertion_before_contact"] = (
+                position is not None
+                and scene.inner_region(
+                    scene.pose(contact[0]["angle"]).actInv(np.asarray(position)),
+                    shallow=True,
+                )
+            )
+            checks["push_contact_before_release"] = bool(release) and any(
+                release[0]["door_contact_forces"].get(frame, 0.0)
+                > PUSH_CONTACT_THRESHOLD_N
+                for frame in PUSH_FRAMES
+            )
+            checks["right_released_before_push"] = bool(push) and all(
+                row["joints"].get(PULL_JOINT, -1.0) > -0.05
+                and all(row["door_contact_forces"].get(pad, 0.0) <= 1.0 for pad in pads)
+                for row in push
+            )
+            checks["inner_push_contact"] = bool(push) and any(
+                [
+                    any(
+                        row["door_contact_forces"].get(frame, 0.0)
+                        > PUSH_CONTACT_THRESHOLD_N
+                        for frame in PUSH_FRAMES
+                    )
+                    for row in release + push
+                ]
+            )
+            checks["push_on_inner_face"] = bool(push) and all(
+                row.get("handoff_push_position") is not None
+                and 0
+                < FramedDoor()
+                .pose(row["angle"])
+                .actInv(np.asarray(row["handoff_push_position"]))[0]
+                < 0.08
+                for row in push
+            )
+            checks["push_opens_door"] = (
+                bool(push) and push[-1]["angle"] - push[0]["angle"] > 0.05
             )
         if "base_coordinates" in report:
             checks["base_coordinates_enabled"] = len(

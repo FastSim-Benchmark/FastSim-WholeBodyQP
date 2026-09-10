@@ -1,5 +1,6 @@
 """Explicit joint preferences and collision-pair policies."""
 
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -41,8 +42,18 @@ class SolverConfig:
     default_motion: JointMotion = field(default_factory=JointMotion)
     joint_motion: dict[str, JointMotion] = field(default_factory=dict)
     collision_policy: CollisionPolicy = field(default_factory=CollisionPolicy)
+    geometry_backend: str = "cpu"
+    geometry_device: str | None = None
 
     def __post_init__(self):
+        if self.geometry_backend not in ("cpu", "cuda"):
+            raise ValueError("geometry_backend must be cpu or cuda")
+        if self.geometry_device is not None and (
+            self.geometry_backend != "cuda"
+            or not isinstance(self.geometry_device, str)
+            or re.fullmatch(r"cuda(?::[0-9]+)?", self.geometry_device) is None
+        ):
+            raise ValueError("geometry_device requires backend=cuda and cuda or cuda:N")
         if (
             type(self.max_iterations) is not int
             or not 1 <= self.max_iterations <= 100000

@@ -235,3 +235,19 @@ def test_continuous_and_mimic_coordinates_and_derivative(tmp_path):
     np.testing.assert_allclose((moved - point) / 1e-6, derivative, atol=2e-7)
     with pytest.raises(ValueError, match="normalized"):
         robot.update(np.zeros(2))
+
+
+def test_prepared_obstacle_capacity_reuses_qp_with_changing_layout(tiny_robot):
+    solver = WholeBodyQP(tiny_robot, 0, obstacle_capacity=2)
+    native = solver.solver
+    target = tiny_robot.pose("tool")
+    obstacle = Obstacle("far", coal.Sphere(0.02), pin.SE3(np.eye(3), np.array([10.0, 0, 0])))
+    for obstacles in ([], [obstacle], []):
+        solver.reset(posture=tiny_robot.q0)
+        assert solver.step(tiny_robot.q0, target, obstacles).velocity is not None
+        assert solver.solver is native
+    with pytest.raises(ValueError, match="capacity"):
+        solver.step(tiny_robot.q0, target, [obstacle] * 3)
+    for invalid in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="capacity"):
+            WholeBodyQP(tiny_robot, 0, obstacle_capacity=invalid)

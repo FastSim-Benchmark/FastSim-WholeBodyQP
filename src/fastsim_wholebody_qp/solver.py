@@ -13,6 +13,7 @@ import pink
 import pinocchio as pin
 from scipy import sparse
 
+from .collision_math import collision_math
 from .config import SolverConfig
 from .grasp import AxialGraspTarget
 from .model import RobotModel, distance, valid_pose
@@ -69,6 +70,7 @@ class WholeBodyQP:
         obstacle_count: int,
         *,
         config: SolverConfig | None = None,
+        obstacle_capacity: int | None = None,
     ):
         config = config or SolverConfig()
         if (
@@ -77,6 +79,13 @@ class WholeBodyQP:
             or obstacle_count < 0
         ):
             raise ValueError("obstacle_count must be a nonnegative integer")
+        if obstacle_capacity is not None and (
+            type(obstacle_capacity) is not int or obstacle_capacity < obstacle_count
+        ):
+            raise ValueError(
+                "obstacle_capacity must be an integer at least obstacle_count"
+            )
+        self.obstacle_capacity = obstacle_capacity
         unknown = set(config.joint_motion) - set(robot.independent)
         if unknown:
             raise ValueError(f"Unknown joint preferences: {sorted(unknown)}")
@@ -122,29 +131,63 @@ class WholeBodyQP:
             self.geometry_bounds.append((center, radius))
         self.max_rows = (
             len(self.self_pairs)
-            + len(robot.geometry.geometryObjects) * obstacle_count
+            + len(robot.geometry.geometryObjects)
+            * (obstacle_count if obstacle_capacity is None else obstacle_capacity)
             + self.n
             + 1
         )
-        self.solver = osqp.OSQP()
+        self.row_capacity = min(self.max_rows, self.n + 16)
+        self._low_usage_steps = 0
+        self._row_keys = ()
+        self._create_workspace(self.row_capacity)
+        self._closed = False
+        self.geometry_math = collision_math(
+            config.geometry_backend, config.geometry_device
+        )
+        self._obstacle_bounds = {}
+
+    def _create_workspace(self, capacity):
+        """Rebuild a capacity bucket, retaining accepted primal history."""
+        solver = osqp.OSQP()
         p = sparse.triu(sparse.csc_matrix(np.ones((self.n, self.n))), format="csc")
         self.p_rows = p.indices.copy()
         self.p_cols = np.repeat(np.arange(self.n), np.diff(p.indptr))
         p.data[:] = np.eye(self.n)[self.p_rows, self.p_cols]
-        a = sparse.csc_matrix(np.ones((self.max_rows, self.n)))
-        self.solver.setup(
+        a = sparse.csc_matrix(np.ones((capacity, self.n)))
+        solver.setup(
             P=p,
             q=np.zeros(self.n),
             A=a,
-            l=np.full(self.max_rows, -np.inf),
-            u=np.full(self.max_rows, np.inf),
+            l=np.full(capacity, -np.inf),
+            u=np.full(capacity, np.inf),
             verbose=False,
             eps_abs=1e-5,
             eps_rel=1e-5,
-            max_iter=config.max_iterations,
+            max_iter=self.config.max_iterations,
             warm_starting=True,
             polishing=False,
         )
+        solver.warm_start(x=self.previous, y=np.zeros(capacity))
+        self.solver = solver
+        self.row_capacity = capacity
+        self._row_keys = ()
+
+    def _ensure_row_capacity(self, required):
+        if required > self.max_rows:
+            raise RuntimeError("Active constraints exceed the admitted geometry layout")
+        capacity = self.row_capacity
+        if required > capacity:
+            capacity = min(self.max_rows, max(required, 2 * capacity))
+            self._low_usage_steps = 0
+        elif required <= capacity // 4 and capacity > self.n + 16:
+            self._low_usage_steps += 1
+            if self._low_usage_steps >= 64:
+                capacity = max(self.n + 16, 2 * required)
+                self._low_usage_steps = 0
+        else:
+            self._low_usage_steps = 0
+        if capacity != self.row_capacity:
+            self._create_workspace(capacity)
 
     def _self_pairs(self):
         model = self.robot.model
@@ -179,8 +222,16 @@ class WholeBodyQP:
                     pairs.append((i, j))
         return pairs, excluded
 
+    def close(self):
+        """Release optional GPU resources when the owning backend closes."""
+        self.geometry_math.close()
+        self._obstacle_bounds.clear()
+        self._closed = True
+
     def reset(self, *, posture=None):
         """Reset warm start and smoothing history between separate executions."""
+        if self._closed:
+            raise RuntimeError("wholebody solver is closed")
         q = (
             self.robot.q0
             if posture is None
@@ -188,7 +239,8 @@ class WholeBodyQP:
         )
         self.posture.set_target(q)
         self.previous[:] = 0.0
-        self.solver.warm_start(x=np.zeros(self.n), y=np.zeros(self.max_rows))
+        self._low_usage_steps = 0
+        self.solver.warm_start(x=np.zeros(self.n), y=np.zeros(self.row_capacity))
 
     def step(
         self, q, target, obstacles, *, point_tasks=(), joint_targets=None, avoid=True
@@ -200,7 +252,12 @@ class WholeBodyQP:
         point_tasks adds simultaneous orientation-free tasks on other frames.
         Avoidance can be disabled explicitly for simulation negative controls.
         """
-        if len(obstacles) != self.obstacle_count:
+        if self._closed:
+            raise RuntimeError("wholebody solver is closed")
+        if self.obstacle_capacity is not None:
+            if len(obstacles) > self.obstacle_capacity:
+                raise ValueError("Obstacle count exceeds the prepared capacity")
+        elif len(obstacles) != self.obstacle_count:
             raise ValueError(
                 "Obstacle layout changed; construct a new solver explicitly"
             )
@@ -278,27 +335,23 @@ class WholeBodyQP:
         smooth = 0.01 / (self.amax**2 * self.dt)
         p += np.diag(smooth)
         c -= smooth * self.previous
-        a = np.zeros((self.max_rows, self.n))
-        lower = np.full(self.max_rows, -np.inf)
-        upper = np.full(self.max_rows, np.inf)
-        row = 0
+        rows, bounds, row_keys = [], [], []
         minimum = np.inf
         closest = None
         distances = {"self": np.inf}
-        jacobians = {}
-
-        def point_jac(frame, point):
-            if frame not in jacobians:
-                jacobians[frame] = pin.getFrameJacobian(
-                    robot.model, robot.data, frame, pin.LOCAL_WORLD_ALIGNED
-                ).reshape(6, self.n)
-            jac = jacobians[frame]
-            return (
-                jac[:3] - pin.skew(point - robot.data.oMf[frame].translation) @ jac[3:]
-            )
+        frame_pairs, offsets, normals = [], [], []
+        objects = robot.geometry.geometryObjects
+        frames = sorted({obj.parentFrame for obj in objects})
+        frame_indices = {frame: i for i, frame in enumerate(frames)}
+        # The final zero Jacobian is the external obstacle endpoint.
+        jacobians = np.zeros((len(frames) + 1, 6, self.n))
+        for frame, i in frame_indices.items():
+            jacobians[i] = pin.getFrameJacobian(
+                robot.model, robot.data, frame, pin.LOCAL_WORLD_ALIGNED
+            ).reshape(6, self.n)
 
         def add_pair(i, shape, pose, name, other_i=None, obstacle=None):
-            nonlocal row, minimum, closest
+            nonlocal minimum, closest
             obj = robot.geometry.geometryObjects[i]
             first_pose = robot.geom_data.oMg[i]
             d, p1, p2 = distance(obj.geometry, first_pose, shape, pose)
@@ -312,50 +365,121 @@ class WholeBodyQP:
                         f"Undefined collision normal for {obj.name}/{name}"
                     )
                 normal = (p1 - p2) / d
-                normal /= np.linalg.norm(normal)
-                derivative = normal @ point_jac(obj.parentFrame, p1)
+                normal_length = np.linalg.norm(normal)
+                if not np.isfinite(normal_length) or normal_length < 1e-12:
+                    raise ValueError(
+                        f"Undefined collision normal for {obj.name}/{name}"
+                    )
+                normal /= normal_length
+                first = frame_indices[obj.parentFrame]
+                second = len(frames)
+                offset1 = p1 - robot.data.oMf[obj.parentFrame].translation
+                offset2 = np.zeros(3)
                 motion = 0.0
                 if other_i is not None:
                     other = robot.geometry.geometryObjects[other_i]
-                    derivative -= normal @ point_jac(other.parentFrame, p2)
+                    second = frame_indices[other.parentFrame]
+                    offset2 = p2 - robot.data.oMf[other.parentFrame].translation
                 if obstacle is not None:
                     motion = normal @ obstacle.velocity_at(p2)
-                a[row] = derivative
-                lower[row] = motion - self.config.distance_gain * (
-                    d - self.safe_distance
+                frame_pairs.append((first, second))
+                offsets.append(np.r_[offset1, offset2])
+                normals.append(normal)
+                bounds.append(
+                    motion - self.config.distance_gain * (d - self.safe_distance)
                 )
-                row += 1
+                row_keys.append(
+                    ("self", i, other_i) if other_i is not None else ("world", i, name)
+                )
 
         kine_done = perf_counter()
-        centers = [
-            pose.act(center)
-            for pose, (center, _) in zip(
+        spheres = [
+            np.r_[pose.act(center), radius]
+            for pose, (center, radius) in zip(
                 robot.geom_data.oMg, self.geometry_bounds, strict=True
             )
         ]
-        for i, j in self.self_pairs:
-            # A bounding-sphere rejection is conservative for the convex hull.
-            if (
-                np.linalg.norm(centers[i] - centers[j])
-                - self.geometry_bounds[i][1]
-                - self.geometry_bounds[j][1]
-                > self.config.activation_distance + 0.02
-            ):
-                continue
-            other = robot.geometry.geometryObjects[j]
-            add_pair(i, other.geometry, robot.geom_data.oMg[j], other.name, other_i=j)
+        # Shape objects are immutable over their admitted lifetime. Keep only
+        # the current layout so replacement captures cannot leak cached bounds.
+        live_bounds = {}
         for obstacle in obstacles:
-            for i, obj in enumerate(robot.geometry.geometryObjects):
-                if robot.model.frames[obj.parentFrame].name in obstacle.allowed_frames:
+            key = id(obstacle.shape)
+            cached = live_bounds.get(key, self._obstacle_bounds.get(key))
+            if cached is None:
+                obstacle.shape.computeLocalAABB()
+                box = obstacle.shape.aabb_local
+                low, high = np.asarray(box.min_), np.asarray(box.max_)
+                if (
+                    np.all(np.isfinite(low))
+                    and np.all(np.isfinite(high))
+                    and np.max(np.abs(np.r_[low, high])) < 1e100
+                ):
+                    center = (low + high) * 0.5
+                    radius = np.linalg.norm(high - low) * 0.5
+                else:
+                    center, radius = np.zeros(3), np.inf
+                cached = (obstacle.shape, center, radius)
+            live_bounds[key] = cached
+            spheres.append(np.r_[obstacle.pose.act(cached[1]), cached[2]])
+        self._obstacle_bounds = live_bounds
+        pairs = list(self.self_pairs)
+        environment = []
+        for oi, obstacle in enumerate(obstacles):
+            group = []
+            for i, obj in enumerate(objects):
+                if (
+                    robot.model.frames[obj.parentFrame].name
+                    not in obstacle.allowed_frames
+                ):
+                    group.append((len(pairs), i))
+                    pairs.append((i, len(objects) + oi))
+            environment.append(group)
+        lower_bounds = self.geometry_math.lower_bounds(
+            np.asarray(spheres, dtype=float).reshape(-1, 4),
+            np.asarray(pairs, dtype=np.int32).reshape(-1, 2),
+        )
+        # Roundoff padding can only admit extra pairs, never discard a near pair.
+        cutoff = self.config.activation_distance + 0.02
+        for k, (i, j) in enumerate(self.self_pairs):
+            if lower_bounds[k] > cutoff + 1e-9:
+                continue
+            other = objects[j]
+            add_pair(i, other.geometry, robot.geom_data.oMg[j], other.name, other_i=j)
+        for obstacle, group in zip(obstacles, environment, strict=True):
+            # Branch-and-bound retains the exact nearest distance per obstacle,
+            # as well as EVERY potentially active pair, not only the nearest.
+            best = np.inf
+            for k, i in sorted(group, key=lambda item: lower_bounds[item[0]]):
+                if lower_bounds[k] > max(cutoff, best) + 1e-9:
                     continue
                 add_pair(
                     i, obstacle.shape, obstacle.pose, obstacle.name, obstacle=obstacle
                 )
+                best = distances[obstacle.name]
+        if frame_pairs:
+            assembled_rows = self.geometry_math.rows(
+                jacobians,
+                np.asarray(frame_pairs, dtype=np.int32),
+                np.asarray(offsets),
+                np.asarray(normals),
+            )
+            if not np.all(np.isfinite(assembled_rows)):
+                raise ValueError("Non-finite collision Jacobian rows")
+            rows.extend(assembled_rows)
         collisions_done = perf_counter()
         if axial_grasp:
-            a[row], lower[row] = target.cone_constraint(tool_pose, tool_jacobian)
-            row += 1
-        active_rows = row
+            derivative, bound = target.cone_constraint(tool_pose, tool_jacobian)
+            rows.append(derivative)
+            bounds.append(bound)
+            row_keys.append(("cone",))
+        active_rows = len(rows)
+        self._ensure_row_capacity(active_rows + self.n)
+        a = np.zeros((self.row_capacity, self.n))
+        lower = np.full(self.row_capacity, -np.inf)
+        upper = np.full(self.row_capacity, np.inf)
+        if active_rows:
+            a[:active_rows] = rows
+            lower[:active_rows] = bounds
         lo = -self.vmax.copy()
         hi = self.vmax.copy()
         for name in robot.independent:
@@ -406,6 +530,11 @@ class WholeBodyQP:
         self.solver.update(
             Px=p[self.p_rows, self.p_cols], q=c, Ax=a.ravel(order="F"), l=lower, u=upper
         )
+        # A packed row may now refer to a different collision pair.
+        keys = tuple(row_keys)
+        if keys != self._row_keys:
+            self.solver.warm_start(x=self.previous, y=np.zeros(self.row_capacity))
+            self._row_keys = keys
         result = self.solver.solve(raise_error=False)
         ended = perf_counter()
         timing = {

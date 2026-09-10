@@ -17,11 +17,33 @@ def main():
     args = parser.parse_args()
     from fastsim_wholebody_qp.model import distance, transform
 
+    from .framed_scene import FramedDoor
+    from .handoff import POLICY, DoorHandoff
     from .preset import create_robot
     from .scene import GRASP_ROTATION, TOOL_LOCAL, door_obstacles
     from .state import pose_from_xyzw
 
-    robot = create_robot(args.asset_root)
+    settings = json.loads((args.run / "report.json").read_text())["settings"]
+    framed = FramedDoor() if settings.get("handoff") is not None else None
+    if framed and (
+        settings.get("pull_hand") != "right"
+        or not settings.get("door_frame")
+        or settings.get("handoff_policy") != POLICY
+    ):
+        raise ValueError(
+            "Use the recorded controller revision to audit historical handoffs with different roles or geometry"
+        )
+    policy = (
+        DoorHandoff(
+            np.deg2rad(settings["angle_deg"]),
+        )
+        if framed
+        else None
+    )
+    robot = create_robot(
+        args.asset_root,
+        tool_frame=framed.pull_tool if framed else "right_gripper_center",
+    )
     stage = Usd.Stage.Open(
         str(args.asset_root / "assets/g2_crsb_swiftpicker/usd/g2_crsB_swiftpicker.usda")
     )
@@ -79,13 +101,20 @@ def main():
         # Invert that relationship to recover the actual measured door pose.
         if "door_pose" in row:
             dpose = pose_from_xyzw(row["door_pose"])
+        elif framed:
+            raise ValueError("Framed handoff audit requires measured door_pose")
         else:
             dpose = (
                 robot.pose("right_gripper_center")
                 * pin.exp6(np.array(row["tool_error"]))
                 * pin.SE3(GRASP_ROTATION, TOOL_LOCAL).inverse()
             )
-        obstacles = door_obstacles(dpose)
+        if framed:
+            obstacles = framed.obstacles(dpose, np.zeros(3), np.zeros(3))
+            policy.phase = row["phase"]
+            policy.configure_contacts(obstacles)
+        else:
+            obstacles = door_obstacles(dpose)
         current_min = {"planning": np.inf, "visual": np.inf}
         for kind, items in (
             (
@@ -157,7 +186,11 @@ def main():
     report = {
         "samples": len(trace),
         "sample_interval_s": 1 / 120,
-        "scope": "Both arms and grippers versus every door part; only two right pads versus handle excluded",
+        "scope": (
+            "Both arms and grippers versus leaf and fixed frame; stage-specific hand/leaf contacts excluded, frame always protected"
+            if framed
+            else "Both arms and grippers versus every door part; only two right pads versus handle excluded"
+        ),
         "usd_visual_meshes": len(meshes),
         "usd_visual_triangles": sum(x[3] for x in meshes),
         "minimums": minimums,
@@ -166,6 +199,12 @@ def main():
             name: max(row["door_contact_forces"][name] for row in trace)
             for name in trace[0]["door_contact_forces"]
         },
+        "frame_contact_max_N": {
+            part.name: max(row["frame_contact_forces"][part.name] for row in trace)
+            for part in framed.frame_parts
+        }
+        if framed
+        else {},
     }
     (args.run / "door_clearance_audit.json").write_text(json.dumps(report, indent=2))
     (args.run / "door_clearance_samples.json").write_text(json.dumps(sample_minimums))

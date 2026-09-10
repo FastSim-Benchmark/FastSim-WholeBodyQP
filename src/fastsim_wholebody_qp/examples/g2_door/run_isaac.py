@@ -22,6 +22,8 @@ def main():
     parser.add_argument("--obstacle", action="store_true")
     parser.add_argument("--secondary-ee", type=float, nargs=3, metavar=("X", "Y", "Z"))
     parser.add_argument("--secondary-weight", type=float, default=2.0)
+    parser.add_argument("--handoff", choices=("sync", "sequential"))
+    parser.add_argument("--insert-depth", type=float, default=0.05)
     parser.add_argument("--ablation-no-avoidance", action="store_true")
     parser.add_argument(
         "--camera-view", choices=("front", "handle", "right"), default="handle"
@@ -38,6 +40,11 @@ def main():
         and 0 < args.secondary_weight < float("inf")
     ):
         parser.error("secondary-ee must be finite and secondary-weight positive")
+    if args.handoff is not None:
+        if args.secondary_ee is not None or args.ablation_no_avoidance:
+            parser.error("handoff cannot combine with secondary-ee or no-avoidance")
+        if not 0.025 <= args.insert_depth <= 0.08:
+            parser.error("insert-depth must be 0.025–0.08m")
     if args.ablation_no_avoidance and not args.obstacle:
         parser.error("the no-avoidance ablation requires --obstacle")
     if not args.asset_root.is_dir():
@@ -74,6 +81,8 @@ def main():
 
     from fastsim_wholebody_qp import Obstacle, PointTarget, RevoluteMotion
 
+    from .framed_scene import FramedDoor
+    from .handoff import POLICY, PUSH_FRAME, DoorHandoff
     from .preset import URDF_RELATIVE, USD_RELATIVE, G2DoorQP, create_robot
     from .scene import (
         DOOR_PARTS,
@@ -89,6 +98,21 @@ def main():
     )
     from .state import pose_from_xyzw
 
+    framed = FramedDoor() if args.handoff is not None else None
+    pull_tool = framed.pull_tool if framed else "right_gripper_center"
+    push_tool = framed.push_tool if framed else "left_gripper_center"
+    pull_joint = framed.pull_joint if framed else "idx71_gripper_r_inner_joint1"
+    pull_pads = (
+        framed.pull_frames
+        if framed
+        else frozenset({"gripper_r_left_support_link", "gripper_r_right_support_link"})
+    )
+    hinge_position = framed.hinge if framed else HINGE
+    parts = framed.parts if framed else DOOR_PARTS
+    grasp_rotation = framed.grasp_rotation if framed else GRASP_ROTATION
+    tool_local = framed.tool_local if framed else TOOL_LOCAL
+    handle_local = framed.handle_local if framed else HANDLE_LOCAL
+
     def cube(stage, path, size, offset, color):
         item = UsdGeom.Cube.Define(stage, path)
         item.CreateSizeAttr(1.0)
@@ -100,11 +124,11 @@ def main():
 
     def make_door(stage):
         root = UsdGeom.Xform.Define(stage, "/World/Door")
-        root.AddTranslateOp().Set(Gf.Vec3d(*HINGE))
+        root.AddTranslateOp().Set(Gf.Vec3d(*hinge_position))
         UsdPhysics.RigidBodyAPI.Apply(root.GetPrim())
         PhysxSchema.PhysxContactReportAPI.Apply(root.GetPrim()).CreateThresholdAttr(0.0)
         UsdPhysics.MassAPI.Apply(root.GetPrim()).CreateMassAttr(4.0)
-        for part in DOOR_PARTS:
+        for part in parts:
             path = f"/World/Door/{part.name}"
             if part.kind == "box":
                 cube(stage, path, part.dimensions, part.position, part.color)
@@ -119,10 +143,10 @@ def main():
         hinge = UsdPhysics.RevoluteJoint.Define(stage, "/World/DoorHinge")
         hinge.CreateBody1Rel().SetTargets([root.GetPath()])
         hinge.CreateAxisAttr("Z")
-        hinge.CreateLocalPos0Attr(Gf.Vec3f(*HINGE))
+        hinge.CreateLocalPos0Attr(Gf.Vec3f(*hinge_position))
         hinge.CreateLocalPos1Attr(Gf.Vec3f(0.0, 0.0, 0.0))
-        hinge.CreateLowerLimitAttr(-100.0)
-        hinge.CreateUpperLimitAttr(5.0)
+        hinge.CreateLowerLimitAttr(-5.0 if framed else -100.0)
+        hinge.CreateUpperLimitAttr(100.0 if framed else 5.0)
         drive = UsdPhysics.DriveAPI.Apply(hinge.GetPrim(), "angular")
         drive.CreateStiffnessAttr(0.0)
         drive.CreateDampingAttr(0.03)
@@ -131,7 +155,7 @@ def main():
             RigidObjectCfg(
                 prim_path="/World/Door",
                 spawn=None,
-                init_state=RigidObjectCfg.InitialStateCfg(pos=tuple(HINGE)),
+                init_state=RigidObjectCfg.InitialStateCfg(pos=tuple(hinge_position)),
             )
         )
 
@@ -169,7 +193,7 @@ def main():
             },
         }
         (args.output / "provenance.json").write_text(json.dumps(provenance, indent=2))
-        model = create_robot(args.asset_root)
+        model = create_robot(args.asset_root, tool_frame=pull_tool)
         sim = sim_utils.SimulationContext(
             sim_utils.SimulationCfg(dt=1 / 240, device=args.device)
         )
@@ -221,6 +245,38 @@ def main():
                 filter_prim_paths_expr=[f"/World/G2/{name}" for name in contact_frames],
             )
         )
+        frame_objects, frame_sensors = [], {}
+        if framed:
+            for part in framed.frame_parts:
+                path = f"/World/DoorFrame/{part.name}"
+                item = RigidObject(
+                    RigidObjectCfg(
+                        prim_path=path,
+                        spawn=sim_utils.CuboidCfg(
+                            size=part.dimensions,
+                            rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                                kinematic_enabled=True
+                            ),
+                            collision_props=sim_utils.CollisionPropertiesCfg(),
+                            activate_contact_sensors=True,
+                            visual_material=sim_utils.PreviewSurfaceCfg(
+                                diffuse_color=part.color
+                            ),
+                        ),
+                        init_state=RigidObjectCfg.InitialStateCfg(
+                            pos=tuple(framed.hinge + part.position)
+                        ),
+                    )
+                )
+                frame_objects.append(item)
+                frame_sensors[part.name] = ContactSensor(
+                    ContactSensorCfg(
+                        prim_path=path,
+                        filter_prim_paths_expr=[
+                            f"/World/G2/{name}" for name in contact_frames
+                        ],
+                    )
+                )
         intruder = intruder_contacts = None
         if args.obstacle:
             intruder = RigidObject(
@@ -272,6 +328,8 @@ def main():
             "handle": [-1.6, 2.2, 2.0],
             "right": [-2.2, -1.2, 1.9],
         }
+        if framed:
+            camera_eyes["handle"][1] *= -1
         camera.set_world_poses_from_view(
             eyes=torch.tensor(
                 [camera_eyes[args.camera_view]],
@@ -284,10 +342,13 @@ def main():
         dt = sim.get_physics_dt()
         solver = G2DoorQP(
             model,
-            5 if args.obstacle else 4,
+            4 + int(args.obstacle) + (len(framed.frame_parts) if framed else 0),
             dt=2 * dt,
             base_weight=args.base_weight,
-            max_iterations=10000 if args.secondary_ee is not None else 1500,
+            safe_distance=0.020 if framed else 0.015,
+            max_iterations=10000
+            if args.secondary_ee is not None or args.handoff
+            else 1500,
         )
         phase = "settle"
         phase_start = 0.0
@@ -308,7 +369,7 @@ def main():
                 "-video_size",
                 "960x720",
                 "-framerate",
-                "15",
+                "30",
                 "-i",
                 "pipe:0",
                 "-an",
@@ -329,6 +390,15 @@ def main():
         rendered_phase = None
         grasp_acquired = False
         door_motion = None
+        handoff = (
+            None
+            if args.handoff is None
+            else DoorHandoff(
+                np.deg2rad(args.angle),
+                mode=args.handoff,
+                depth=args.insert_depth,
+            )
+        )
         secondary = None
         open_time = None
         alignment = {}
@@ -374,7 +444,7 @@ def main():
                 # Distances are expressed from the link origin at the hinge.
                 # root_vel_w aliases COM velocity and would count rotational motion twice.
                 spatial_velocity = door.data.root_link_vel_w.torch[0].cpu().numpy()
-                current = model.pose("right_gripper_center")
+                current = model.pose(pull_tool)
                 forces = contact_sensor.data.force_matrix_w.torch[0, 0].cpu().numpy()
                 contact_forces = dict(
                     zip(
@@ -384,14 +454,13 @@ def main():
                     )
                 )
                 if phase == "grasp" and all(
-                    contact_forces[f"gripper_r_{side}_support_link"] > 1.0
-                    for side in ("left", "right")
+                    contact_forces[pad] > 1.0 for pad in pull_pads
                 ):
                     grasp_acquired = True
                 if phase == "settle" and time >= 0.5:
                     phase, phase_start = "approach", time
                     print("PHASE", phase, flush=True)
-                nominal = dpose * pin.SE3(GRASP_ROTATION, TOOL_LOCAL)
+                nominal = dpose * pin.SE3(grasp_rotation, tool_local)
                 error = pin.log6(current.inverse() * nominal).vector
                 if (
                     phase == "approach"
@@ -419,13 +488,13 @@ def main():
                         "PHASE",
                         phase,
                         "grip_q",
-                        observed["idx71_gripper_r_inner_joint1"],
+                        observed[pull_joint],
                         flush=True,
                     )
                 target = nominal
                 if phase == "settle":
                     target = current
-                elif phase == "open":
+                elif phase == "open" and handoff is None:
                     door_motion.lookahead = max(
                         1e-6,
                         args.opening_lookahead_rad
@@ -444,7 +513,11 @@ def main():
                         )
                 elif phase == "hold":
                     target = grasp_pose(-np.deg2rad(args.angle))
-                if phase in ("open", "hold") and args.grasp_mode == "axial":
+                if (
+                    handoff is None
+                    and phase in ("open", "hold")
+                    and args.grasp_mode == "axial"
+                ):
                     grasp_angle = (
                         desired_angle if phase == "open" else -np.deg2rad(args.angle)
                     )
@@ -456,9 +529,27 @@ def main():
                     if phase in ("grasp", "open", "hold")
                     else 0.0
                 )
-                obstacles = door_obstacles(
+                obstacles = (framed.obstacles if framed else door_obstacles)(
                     dpose, spatial_velocity[:3], spatial_velocity[3:]
                 )
+                if handoff is not None and open_time is not None:
+                    reference, secondary = handoff.update(
+                        time,
+                        angle,
+                        current,
+                        model.pose(PUSH_FRAME).translation,
+                        observed[pull_joint],
+                        contact_forces,
+                    )
+                    phase = handoff.phase
+                    target = handoff.pull_target(
+                        reference, args.grasp_mode, np.deg2rad(args.grasp_tilt_deg)
+                    )
+                    grip = 0.0 if handoff.released else None
+                    handoff.configure_contacts(obstacles)
+                    if handoff.failure is not None:
+                        fail = {"step": step, "phase": phase, "status": handoff.failure}
+                        break
                 if intruder is not None:
                     obstacles.append(
                         Obstacle(
@@ -505,8 +596,8 @@ def main():
                             model.model.upperPositionLimit[qi],
                         )
                 command = model.positions(command_q)
-                if grasp_acquired:
-                    command["idx71_gripper_r_inner_joint1"] = -0.78
+                if grasp_acquired and not (handoff is not None and handoff.released):
+                    command[pull_joint] = -0.78
                 positions = torch.tensor(
                     [[command[name] for name in robot.joint_names]], device=sim.device
                 )
@@ -539,15 +630,41 @@ def main():
                         for name in contact_frames
                         if name in robot.body_names
                     }
+                frame_forces = {
+                    name: float(
+                        torch.linalg.vector_norm(
+                            sensor.data.force_matrix_w.torch, dim=-1
+                        ).max()
+                    )
+                    for name, sensor in frame_sensors.items()
+                }
                 trace.append(
                     {
                         "time": time,
                         "phase": phase,
                         "angle": angle,
-                        "door_goal_reached": door_motion is not None
-                        and door_motion.done,
+                        "door_goal_reached": handoff.done
+                        if handoff is not None
+                        else door_motion is not None and door_motion.done,
+                        "handoff_push_position": model.pose(
+                            PUSH_FRAME
+                        ).translation.tolist()
+                        if handoff is not None
+                        else None,
+                        "assist_goal": handoff.desired_point.tolist()
+                        if handoff is not None and handoff.desired_point is not None
+                        else None,
+                        "assist_velocity": secondary.velocity.tolist()
+                        if secondary is not None
+                        else None,
+                        "handoff_waypoint": handoff.waypoint
+                        if handoff is not None
+                        else None,
+                        "assist_frame": push_tool
+                        if secondary is None
+                        else secondary.frame,
                         "assist_position": model.pose(
-                            "left_gripper_center"
+                            push_tool if secondary is None else secondary.frame
                         ).translation.tolist(),
                         "assist_target": None
                         if secondary is None
@@ -555,13 +672,13 @@ def main():
                         "assist_depth": None
                         if secondary is None
                         else float(
-                            model.pose("left_gripper_center").translation[0] - HINGE[0]
+                            model.pose(push_tool).translation[0] - hinge_position[0]
                         ),
                         "door_pose": raw_pose.tolist(),
                         "tool_error": error.tolist(),
                         "grasp_drift": relative_error,
                         "grasp_center_error": (
-                            current.act(TOOL_CONTACT_POINT) - dpose.act(HANDLE_LOCAL)
+                            current.act(TOOL_CONTACT_POINT) - dpose.act(handle_local)
                         ).tolist(),
                         "grasp_axis_tilt": float(
                             np.arccos(
@@ -595,6 +712,7 @@ def main():
                         if intruder is not None
                         else None,
                         "door_contact_forces": contact_forces,
+                        "frame_contact_forces": frame_forces,
                     }
                 )
                 trace_stream.write(json.dumps(trace[-1]) + "\n")
@@ -612,6 +730,14 @@ def main():
                         result.closest_pair,
                         flush=True,
                     )
+                if frame_forces and max(frame_forces.values()) > 1.0:
+                    fail = {
+                        "step": step,
+                        "phase": phase,
+                        "status": "frame_contact",
+                        "forces": frame_forces,
+                    }
+                    break
                 if args.ablation_no_avoidance and (
                     unexpected_force > 2.0 or result.minimum_distance < -0.003
                 ):
@@ -627,11 +753,15 @@ def main():
             robot.update(dt)
             door.update(dt)
             contact_sensor.update(dt)
+            for item in frame_objects:
+                item.update(dt)
+            for sensor in frame_sensors.values():
+                sensor.update(dt)
             if intruder is not None:
                 intruder.update(dt)
                 intruder_contacts.update(dt)
             camera.update(dt)
-            if step % 16 == 0:
+            if step % 8 == 0:
                 rgb = camera.data.output["rgb"]
                 if hasattr(rgb, "torch"):
                     rgb = rgb.torch
@@ -641,12 +771,20 @@ def main():
                         args.output / f"{phase}.png", rgb[0].cpu().numpy()[..., :3]
                     )
                     rendered_phase = phase
-            if door_motion is not None and door_motion.done:
+            if (
+                handoff.done
+                if handoff is not None
+                else door_motion is not None and door_motion.done
+            ):
                 break
         if (
             not args.probe
             and fail is None
-            and (door_motion is None or not door_motion.done)
+            and (
+                not handoff.done
+                if handoff is not None
+                else door_motion is None or not door_motion.done
+            )
         ):
             fail = {"step": step, "phase": phase, "status": "step_budget_exhausted"}
         writer.stdin.close()
@@ -703,9 +841,28 @@ def main():
                 "camera_view": args.camera_view,
                 "secondary_ee": args.secondary_ee,
                 "secondary_weight": args.secondary_weight,
+                "handoff": args.handoff,
+                "pull_hand": "right",
+                "push_hand": "left" if framed else None,
+                "door_frame": bool(framed),
+                "handoff_policy": POLICY if handoff else None,
+                "control_hz": 120,
+                "physics_hz": 240,
+                "video_fps": 30,
+                "insert_depth_m": args.insert_depth,
                 "completion": "measured_door_angle",
                 "angle_tolerance_rad": 0.005,
             },
+            "frame_geometry": [
+                {
+                    "name": part.name,
+                    "size": part.dimensions,
+                    "position": (framed.hinge + part.position).tolist(),
+                }
+                for part in framed.frame_parts
+            ]
+            if framed
+            else [],
             "self_pairs": len(solver.self_pairs),
             "base_coordinates": [
                 {

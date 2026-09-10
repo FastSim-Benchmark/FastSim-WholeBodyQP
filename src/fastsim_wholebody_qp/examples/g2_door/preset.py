@@ -21,9 +21,9 @@ LEFT_GRIPPER = "idx31_gripper_l_inner_joint1"
 BASE_JOINTS = ("joint_mobile_forward", "joint_mobile_side", "joint_mobile_yaw")
 
 
-def create_robot(asset_root: Path) -> RobotModel:
+def create_robot(asset_root: Path, *, tool_frame="right_gripper_center") -> RobotModel:
     initial = json.loads(files(__package__).joinpath("initial_joints.json").read_text())
-    return RobotModel(Path(asset_root) / URDF_RELATIVE, "right_gripper_center", initial)
+    return RobotModel(Path(asset_root) / URDF_RELATIVE, tool_frame, initial)
 
 
 def collision_policy(robot: RobotModel) -> CollisionPolicy:
@@ -107,8 +107,12 @@ class G2DoorQP(WholeBodyQP):
             obstacles,
             point_tasks=point_tasks,
             joint_targets={
-                RIGHT_GRIPPER: gripper_target,
-                LEFT_GRIPPER: 0.0,
+                RIGHT_GRIPPER: gripper_target
+                if self.robot.tool_frame == "right_gripper_center"
+                else 0.0,
+                LEFT_GRIPPER: gripper_target
+                if self.robot.tool_frame == "left_gripper_center"
+                else 0.0,
             },
             avoid=avoid,
         )

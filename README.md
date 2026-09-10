@@ -32,6 +32,33 @@ assets. G2 model tests are explicitly skipped unless `G2_ASSET_ROOT` is set.
 Isaac Lab / Isaac Sim are installed separately; the core installation does not
 download a simulator. See [environment and evidence](docs/validation.md).
 
+
+### Optional CUDA geometry math
+
+Install the `gpu` extra (Warp 1.13) and set
+`SolverConfig(geometry_backend="cuda")`. CPU remains the default. CUDA performs
+batched conservative bounding-sphere distance bounds and relative collision
+Jacobian assembly in float64. Coal computes witnesses against supplied convex or triangle geometry on CPU;
+Pinocchio/Pink and the dynamically compacted OSQP remain on CPU. The numerical backend preserves the supplied geometry representation. Missing CUDA/Warp fails explicitly.
+No simulator handle or scene query is used by the numerical backend.
+
+Mission selects `config.geometry_backend: cuda` in its `wholebody_qp` profile and
+supplies measured state, geometry, transforms, twists and contact permissions
+through the existing `WholeBodyProblem` boundary. GPU streams and reusable
+buffers belong to that backend, survive Motion restarts, and are released by
+`WholeBodyQP.close()` / Mission backend shutdown. Each operation synchronizes its
+own stream before CPU consumption. Capacity grows with admitted workloads; the
+buffers retain their peak capacity until close.
+
+Broadphase retains every potentially active pair and the exact nearest distance
+per obstacle (self-distance keeps its existing activation-neighborhood scope).
+It only skips pairs whose conservative lower bound cannot affect either result.
+Run opt-in CUDA tests with `WHOLEBODY_QP_TEST_CUDA=1`. GPU transfer/launch overhead
+can outweigh arithmetic savings on small scenes; benchmark the actual profile.
+`benchmarks/mission_geometry.py --assets G2_DIR --trace TRACE --output REPORT`
+replays recorded G2 states through Mission's numerical boundary; it is not a live
+capture or physical opening test.
+
 ## Minimal API
 
 ```python
@@ -90,6 +117,76 @@ from an EE target or a predicted state.
 
 ## Physical G2 door opening
 
+The composite mode uses **the right hand to pull and the left hand to insert
+and push**. Add `--handoff sync` to approach the gap while pulling, or
+`--handoff sequential` to pull first. The existing hinge, handle and positive-angle
+opening direction stay fixed; the right hand follows the leaf toward the robot's
+right. Every composite run includes two fixed jambs, a header
+and a sill. Physics colliders and QP obstacles use the same `FramedDoor` geometry;
+the frame stays fixed when the leaf rotates and never receives contact exemptions.
+Each frame member has a robot-contact sensor, and measured frame contact above
+1 N stops the run. The verifier requires the authored frame geometry, observations
+for all four members, at least 10 mm modeled frame clearance and no frame contact.
+
+Append `--handoff sync --grasp-mode fixed --insert-depth 0.05 --steps 19200`
+to the command below. The handoff uses the measured inside region and contact,
+with no annotated pull-to-push angle. The left hand approaches the free edge at
+its initial height, clipped to a usable band near the handle. A short access
+route is generated from the panel dimensions. Once the tracked pad is shallowly
+inside the usable panel region, the right hand holds its measured pose and the
+left hand acquires gentle contact. Contact above 0.1 N immediately opens the
+right gripper. Measured release starts pushing and a simultaneous four-second
+quintic right-hand retreat; there is no wait for the retreat endpoint.
+
+The left hand remains an orientation-free point task. Its requested velocity
+slews at at most 0.08 m/s², toward a 0.06 m/s access limit and 0.02 m/s contact/push
+limit. These are smooth task requests, not hard bounds on physical hand motion;
+the same QP still protects the complete hands, arms and fixed frame. Pulling
+ramps up over two seconds. The final opening tolerance remains 0.005 rad.
+A measured push followed by at least 0.05 rad of additional opening and the goal
+angle is required; the passive hinge may coast after unilateral contact.
+
+`--handoff sequential` delays the left-hand approach until the measured free-edge
+opening exceeds the frame depth plus the hand margin. It uses the same contact-
+driven transfer. No `--handoff-angle` argument is needed. The panel, hinge, frame,
+handle and robot geometry must still be known; this example generates an access
+route and selects a contact location, rather than perceiving an unknown door or
+solving a global motion plan. If access is not achieved by the goal angle or the
+bounded stage timeout, the run fails explicitly. Pull/push stages have 40 seconds
+and contact/release stages 20 seconds of simulated time.
+
+Physics runs at 240 Hz, QP control at 120 Hz, and video at 30 fps. Increasing the
+step budget increases allowed simulated duration, not the controller frequency.
+The velocity smoothing is applied before solving, never as a post-filter that
+could invalidate collision constraints. Actual wall-clock controller latency
+is recorded separately and does not establish real-time 120 Hz performance.
+
+This mode cannot combine with `--secondary-ee` or the collision ablation. Omit
+`--handoff` for the original right-hand single-tool experiment. Historical
+`handoff-sync-*`, `left-pull-framed-*` and `right-pull-same-swing-*` recordings
+use earlier geometry or task policies; use their recorded source revision for
+auditing. The current report records `handoff_policy=geometry_contact_v2`.
+
+Earlier fixed-angle experiments exposed three distinct limits: gripper/model
+alignment error (7.09 mm versus a 2 mm criterion), intermittent bilateral grasp
+contact (64.4% of pulling samples), and stage gates that stalled despite usable
+access/contact. These development trials do not estimate a statistical failure
+rate. The geometric handoff addresses stage timing and target discontinuities;
+it does not repair the physical gripper model or certify grasp robustness.
+
+Run `geometry-handoff-20260909-01` reached 49.73 degrees in 39.35 simulated seconds,
+with 20.1 mm minimum modeled frame clearance and zero measured frame/unintended
+door contact. Inside access was acquired at 17.94 degrees, contact caused release
+at 17.98 degrees, and measured gripper release allowed simultaneous push/retreat
+at 19.27 degrees. During pulling, peak left-pad speed reconstructed from measured
+joints fell from 1.463 to 0.058 m/s relative to `right-pull-same-swing-20260909-04`.
+The new video is 30 fps; `speed-comparison.png` and `smoothing-comparison.json`
+contain the speed evidence. The final minimum-depth boundary fix was replayed
+against all recorded policy observations with identical phases/task velocities.
+All 100 tests, Ruff checks and the build passed. Physical verification still
+fails the bilateral preload fraction (62.7% above 1 N on both pads) and model/
+physics alignment (4.84 mm versus 2 mm), while transfer and clearance checks pass.
+
 Provide an existing asset directory containing
 `assets/g2_crsb_swiftpicker/{urdf,usd,...}`. Robot meshes and USDs are external;
 only the example posture and procedural door are bundled.
@@ -135,6 +232,19 @@ the difference between a simulated control cadence and wall-clock performance.
 
 ## Scope
 
+For changing obstacle sets, construct `WholeBodyQP` with `obstacle_capacity=N`.
+The solver accepts zero through `N` obstacles; exceeding this admitted obstacle
+capacity is rejected. Matrix storage follows the current active constraints,
+including self-collision, environment collision, the grasp cone and joint limits.
+All active rows are retained: there is no fixed 63-row limit. OSQP is reused within
+a capacity bucket, grows when needed, and shrinks after 64 consecutive steps at
+no more than one-quarter utilization (minimum storage: joint count plus 16 rows,
+capped by the theoretical maximum). Resizing preserves accepted velocity history;
+changed row identities reset dual warm starts. This changes storage, not the
+objective or safety bounds. Rebuilding incurs occasional allocation latency.
+Omitting this argument preserves the fixed initial obstacle-count contract.
+The caller supplies current obstacle poses and velocities on each step.
+
 This is a local kinematic controller. Its hard inequalities apply to the current
 linearized QP, within numerical tolerances. They are **not a mathematical proof
 that the physical gripper can never hit the door panel**. Geometry approximation,
@@ -143,3 +253,30 @@ The core does not provide global planning, torque/force control, perception,
 latch turning, wheel-ground allocation or a certified emergency stop.
 
 MIT-licensed project code; see [third-party and asset terms](THIRD_PARTY_NOTICES.md).
+
+### GPU portability and geometry fidelity
+
+`SolverConfig(geometry_backend="cuda", geometry_device="cuda:1")` selects an
+explicit visible CUDA device. Omit `geometry_device` to use Warp's current CUDA
+device (`cuda`); the implementation no longer forces device zero. Device ordinals
+are process-local, including CUDA visibility/container restrictions. Selection
+is frozen when the backend is prepared; all buffers, streams and launches use
+that device. Unsupported or unavailable selections fail without substitution.
+
+CUDA kernels are JIT compiled for the selected device, with no RTX 5090 or fixed
+SM target. GPU support is NVIDIA CUDA, not AMD/ROCm or Apple/Metal. Choose `cpu`
+without a device selector on machines without supported CUDA; this path does not
+import Warp. Only Linux x86-64 / Python 3.12 / RTX 5090 was tested here; portability
+is not a claim of validation on every OS, GPU or driver. For the supported Warp
+1.13 line, see [its compatibility matrix](https://nvidia.github.io/warp/v1.13/user_guide/compatibility.html).
+Keep the installed Warp wheel, driver and compute capability compatible; a local
+CUDA toolkit version alone does not determine compatibility.
+
+Mission now preserves captured `TRIANGLE_MESH` as a triangle BVH; only declared
+`CONVEX_MESH` resources are convexified. BVH bounding volumes are used to skip
+queries, not as solid obstacles. Robot URDF collision meshes still use their
+existing per-link convex model. A captured convex hull or box cannot recover a
+cavity discarded upstream. Triangle queries model surfaces and local overlap,
+not a global inside/outside certificate for arbitrary non-watertight assets;
+ambiguous collision normals reject the QP. Physical closed-loop safety and
+performance must be revalidated for the actual mesh representation.
