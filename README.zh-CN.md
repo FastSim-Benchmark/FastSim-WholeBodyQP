@@ -1,5 +1,17 @@
 # FastSim WholeBodyQP
 
+固定多末端模型可使用 `RobotModel(urdf, tool_frames=("left_ee", "right_ee"))` 构造，
+不必指定默认 `tool_frame`。通过
+`solver.step(q, obstacles=obstacles, frame_targets={frame: target})` 同时约束一个或
+多个末端；目标为 `SE3` 或 `AxialGraspTarget`，也可只使用 `point_tasks` 位置目标。
+末端及 Pink 目标对象只注册一次。未指定目标的手臂仍保留碰撞几何。
+
+`set_held_positions({joint: captured_position})` 保持捕获位置，直到显式替换或用 `{}`
+释放。速度约束使下一积分步保持该位置，连续关节使用最短角差修正。锁定与速度或
+碰撞约束冲突时返回失败，`joint_targets` 不能覆盖锁定。使用 `fixed_workspace=True`
+时，切换末端目标、锁定和限速保持同一 OSQP 实例和关节维度。配置只在执行之间修改，
+由调用方串行化访问。
+
 [English](README.md) · [API 与集成](docs/api.zh-CN.md) · [安全边界](docs/safety.zh-CN.md) · [G2 验证](docs/validation.zh-CN.md)
 
 基于 Pinocchio、Coal、Pink、OSQP 的独立 CPU 全身速度级 QP。支持末端位姿跟踪，
@@ -62,6 +74,11 @@ q_next = pin.integrate(robot.model, q, result.velocity * solver.dt)
 示例关节名和工具帧必须与输入 URDF 一致。底盘坐标始终参与优化；增大正权重会降低
 使用偏好，不会把速度限制设为零。[API 文档](docs/api.zh-CN.md)说明接触白名单、
 圆弧、绕轴自由度、自碰撞排除和执行职责。
+
+要在不同运动模式中复用同一个原生实例，构造时设置 `fixed_workspace=True` 和
+`obstacle_capacity`，随后在两次执行之间调用
+`configure_motion(joint_motion=..., tool_frame=...)`。关节权重现在表达独立于速度
+限制的 SI 运动代价；旧的按速度归一化权重需要重新验证。
 
 ## 可选的第二 EE 目标
 

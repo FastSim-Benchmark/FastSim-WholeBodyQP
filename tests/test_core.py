@@ -30,7 +30,7 @@ def test_generic_robot_allocation_and_urdf_velocity_caps(tiny_robot):
     robot = tiny_robot
     speeds = []
     target = pin.SE3(np.eye(3), np.array([0.1, 0, 0]))
-    for weight in (0.01, 50.0):
+    for weight in (0.01, 500.0):
         solver = WholeBodyQP(
             robot,
             0,
@@ -43,6 +43,30 @@ def test_generic_robot_allocation_and_urdf_velocity_caps(tiny_robot):
         assert np.all(np.abs(result.velocity) <= solver.vmax + 1e-4)
         speeds.append(result.velocity[0])
     assert 0 < speeds[1] < speeds[0] / 10
+
+
+def test_motion_modes_preserve_native_workspace_and_weight_metric(tiny_robot):
+    solver = WholeBodyQP(tiny_robot, 0, obstacle_capacity=1, fixed_workspace=True)
+    workspace = solver.solver
+    motion = {"base_x": JointMotion(speed_limit=0.1, weight=5.0)}
+    solver.configure_motion(joint_motion=motion)
+    metric = solver.regularizer.copy()
+    for speed in (0.2, 0.05, 0.1):
+        solver.configure_motion(
+            joint_motion={"base_x": JointMotion(speed_limit=speed, weight=5.0)}
+        )
+        np.testing.assert_array_equal(solver.regularizer, metric)
+        result = solver.step(
+            tiny_robot.q0, pin.SE3(np.eye(3), np.array([0.1, 0, 0])), []
+        )
+        assert result.velocity is not None
+        assert abs(result.velocity[0]) <= speed + 1e-4
+        assert solver.solver is workspace
+    previous = solver.vmax.copy()
+    with pytest.raises(ValueError, match="Unknown tool frame"):
+        solver.configure_motion(joint_motion={}, tool_frame="missing")
+    np.testing.assert_array_equal(solver.vmax, previous)
+    solver.close()
 
 
 def test_moving_obstacle_requires_retreat_and_excludes_only_allowed_pair(tiny_robot):
@@ -241,7 +265,9 @@ def test_prepared_obstacle_capacity_reuses_qp_with_changing_layout(tiny_robot):
     solver = WholeBodyQP(tiny_robot, 0, obstacle_capacity=2)
     native = solver.solver
     target = tiny_robot.pose("tool")
-    obstacle = Obstacle("far", coal.Sphere(0.02), pin.SE3(np.eye(3), np.array([10.0, 0, 0])))
+    obstacle = Obstacle(
+        "far", coal.Sphere(0.02), pin.SE3(np.eye(3), np.array([10.0, 0, 0]))
+    )
     for obstacles in ([], [obstacle], []):
         solver.reset(posture=tiny_robot.q0)
         assert solver.step(tiny_robot.q0, target, obstacles).velocity is not None

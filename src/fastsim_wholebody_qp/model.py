@@ -10,7 +10,13 @@ import pinocchio as pin
 
 class RobotModel:
     def __init__(
-        self, urdf: Path, tool_frame: str, initial_positions=None, *, package_dirs=()
+        self,
+        urdf: Path,
+        tool_frame: str | None = None,
+        initial_positions=None,
+        *,
+        package_dirs=(),
+        tool_frames=(),
     ):
         """Load a fixed-root URDF of scalar and continuous joints, including mimics.
 
@@ -22,8 +28,19 @@ class RobotModel:
         if not self.urdf.is_file():
             raise FileNotFoundError(self.urdf)
         self.model = pin.buildModelFromUrdf(str(self.urdf), mimic=True)
-        if not self.model.existFrame(tool_frame):
+        if tool_frame is not None and not self.model.existFrame(tool_frame):
             raise ValueError(f"Unknown tool frame: {tool_frame}")
+        declared = tuple(tool_frames)
+        if len(set(declared)) != len(declared) or any(
+            not isinstance(frame, str) or not self.model.existFrame(frame)
+            for frame in declared
+        ):
+            raise ValueError("tool_frames must name unique URDF frames")
+        if declared and tool_frame is not None and tool_frame not in declared:
+            raise ValueError("default tool_frame must belong to tool_frames")
+        self.tool_frames = declared or tuple(
+            dict.fromkeys(frame.name for frame in self.model.frames)
+        )
         self.tool_frame = tool_frame
         self.data = self.model.createData()
         self.geometry = pin.buildGeomFromUrdf(
@@ -39,7 +56,7 @@ class RobotModel:
                 obj.geometry.buildConvexHull(True, "Qt")
                 obj.geometry = obj.geometry.convex
         self.geom_data = self.geometry.createData()
-        self.tool = self.model.getFrameId(tool_frame)
+        self.tool = None if tool_frame is None else self.model.getFrameId(tool_frame)
         root = ET.parse(self.urdf).getroot()
         self.independent = [
             j.get("name")

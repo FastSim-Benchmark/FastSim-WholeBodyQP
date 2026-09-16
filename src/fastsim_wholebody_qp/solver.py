@@ -71,8 +71,11 @@ class WholeBodyQP:
         *,
         config: SolverConfig | None = None,
         obstacle_capacity: int | None = None,
+        fixed_workspace: bool = False,
     ):
         config = config or SolverConfig()
+        if type(fixed_workspace) is not bool:
+            raise TypeError("fixed_workspace must be a bool")
         if (
             not isinstance(obstacle_count, int)
             or isinstance(obstacle_count, bool)
@@ -86,6 +89,7 @@ class WholeBodyQP:
                 "obstacle_capacity must be an integer at least obstacle_count"
             )
         self.obstacle_capacity = obstacle_capacity
+        self.fixed_workspace = fixed_workspace
         unknown = set(config.joint_motion) - set(robot.independent)
         if unknown:
             raise ValueError(f"Unknown joint preferences: {sorted(unknown)}")
@@ -94,13 +98,18 @@ class WholeBodyQP:
         dt = self.dt
         self.obstacle_count = obstacle_count
         self.n = robot.model.nv
-        self.task = pink.FrameTask(
-            robot.tool_frame,
-            position_cost=8.0,
-            orientation_cost=2.0,
-            gain=4.0 * dt,
-            lm_damping=1e-4,
-        )
+        self.frame_tasks = {
+            frame: pink.FrameTask(
+                frame,
+                position_cost=8.0,
+                orientation_cost=2.0,
+                gain=4.0 * dt,
+                lm_damping=1e-4,
+            )
+            for frame in robot.tool_frames
+        }
+        self.task = self.frame_tasks.get(robot.tool_frame)
+        self.held_positions = {}
         self.posture = pink.PostureTask(cost=0.04, gain=dt)
         self.posture.set_target(robot.q0)
         self.previous = np.zeros(self.n)
@@ -119,8 +128,8 @@ class WholeBodyQP:
             raise ValueError(
                 "Every independent joint must have a positive finite velocity limit"
             )
-        # Normalize motion penalties across metres and radians.
-        self.regularizer = np.diag(self.weights / self.vmax**2)
+        # Preferences penalize SI joint motion independently of speed modes.
+        self.regularizer = np.diag(self.weights)
         self.self_pairs, self.excluded_pairs = self._self_pairs()
         self.geometry_bounds = []
         for obj in robot.geometry.geometryObjects:
@@ -134,9 +143,11 @@ class WholeBodyQP:
             + len(robot.geometry.geometryObjects)
             * (obstacle_count if obstacle_capacity is None else obstacle_capacity)
             + self.n
-            + 1
+            + len(robot.tool_frames)
         )
-        self.row_capacity = min(self.max_rows, self.n + 16)
+        self.row_capacity = (
+            self.max_rows if fixed_workspace else min(self.max_rows, self.n + 16)
+        )
         self._low_usage_steps = 0
         self._row_keys = ()
         self._create_workspace(self.row_capacity)
@@ -175,6 +186,8 @@ class WholeBodyQP:
     def _ensure_row_capacity(self, required):
         if required > self.max_rows:
             raise RuntimeError("Active constraints exceed the admitted geometry layout")
+        if self.fixed_workspace:
+            return
         capacity = self.row_capacity
         if required > capacity:
             capacity = min(self.max_rows, max(required, 2 * capacity))
@@ -188,6 +201,72 @@ class WholeBodyQP:
             self._low_usage_steps = 0
         if capacity != self.row_capacity:
             self._create_workspace(capacity)
+
+    def configure_motion(self, *, joint_motion, tool_frame=None):
+        """Apply preferences and speed bounds between executions without rebuilding OSQP.
+
+        Unspecified coordinates use the constructor's default motion settings.
+        Preferences penalize squared SI joint velocities and are independent of
+        the speed bounds. The robot topology and collision capacity stay fixed.
+        """
+        if self._closed:
+            raise RuntimeError("wholebody solver is closed")
+        unknown = set(joint_motion) - set(self.robot.independent)
+        if unknown:
+            raise ValueError(f"Unknown joint preferences: {sorted(unknown)}")
+        frame = self.robot.tool_frame if tool_frame is None else tool_frame
+        if frame is not None and frame not in self.frame_tasks:
+            raise ValueError(f"Unknown tool frame: {frame}")
+        velocity, acceleration, weights = (np.empty(self.n) for _ in range(3))
+        from .config import JointMotion
+
+        for name in self.robot.independent:
+            motion = joint_motion.get(name, self.config.default_motion)
+            if not isinstance(motion, JointMotion):
+                raise TypeError("joint_motion values must be JointMotion")
+            joint = self.robot.model.joints[self.robot.model.getJointId(name)]
+            velocity[joint.idx_v] = min(
+                motion.speed_limit, self.robot.model.velocityLimit[joint.idx_v]
+            )
+            acceleration[joint.idx_v] = motion.acceleration_scale
+            weights[joint.idx_v] = motion.weight
+        if not np.all(np.isfinite(velocity)) or np.any(velocity <= 0):
+            raise ValueError("motion speed limits must be finite and positive")
+        self.vmax[:], self.amax[:], self.weights[:] = velocity, acceleration, weights
+        self.regularizer[:] = np.diag(weights)
+        self.robot.tool_frame = frame
+        self.robot.tool = None if frame is None else self.robot.model.getFrameId(frame)
+        self.task = self.frame_tasks.get(frame)
+        self.previous[:] = 0
+        self.solver.warm_start(x=np.zeros(self.n), y=np.zeros(self.row_capacity))
+
+    def set_held_positions(self, positions):
+        """Replace captured position holds without changing the model or OSQP.
+
+        The caller captures positions once per motion. Empty input releases all
+        holds. Unlike joint_targets, these are exact next-step position bounds.
+        """
+        if self._closed:
+            raise RuntimeError("wholebody solver is closed")
+        positions = dict(positions)
+        for name, value in positions.items():
+            if name not in self.robot.independent:
+                raise ValueError(f"Unknown held joint: {name}")
+            joint = self.robot.model.joints[self.robot.model.getJointId(name)]
+            if (
+                isinstance(value, bool)
+                or not np.isfinite(value)
+                or (
+                    joint.nq == 1
+                    and not self.robot.model.lowerPositionLimit[joint.idx_q]
+                    <= value
+                    <= self.robot.model.upperPositionLimit[joint.idx_q]
+                )
+            ):
+                raise ValueError(f"Invalid held position: {name}")
+        self.held_positions = positions
+        self.previous[:] = 0
+        self.solver.warm_start(x=np.zeros(self.n), y=np.zeros(self.row_capacity))
 
     def _self_pairs(self):
         model = self.robot.model
@@ -243,13 +322,23 @@ class WholeBodyQP:
         self.solver.warm_start(x=np.zeros(self.n), y=np.zeros(self.row_capacity))
 
     def step(
-        self, q, target, obstacles, *, point_tasks=(), joint_targets=None, avoid=True
+        self,
+        q,
+        target=None,
+        obstacles=(),
+        *,
+        point_tasks=(),
+        joint_targets=None,
+        frame_targets=None,
+        avoid=True,
     ):
         """Return velocity or an explicit rejection; never applies a command.
 
         joint_targets maps scalar independent joints to position targets. None
         requests zero velocity for a contact-held joint. It does not apply force.
         point_tasks adds simultaneous orientation-free tasks on other frames.
+        frame_targets maps admitted frames to simultaneous SE3/AxialGraspTarget
+        goals. Omitted frames are free; no default tool is needed for this form.
         Avoidance can be disabled explicitly for simulation negative controls.
         """
         if self._closed:
@@ -262,18 +351,31 @@ class WholeBodyQP:
                 "Obstacle layout changed; construct a new solver explicitly"
             )
         q = self.robot.validate_configuration(q)
+        targets = dict(frame_targets or {})
+        if target is not None:
+            if self.robot.tool_frame is None:
+                raise ValueError("a positional target requires a default tool_frame")
+            if self.robot.tool_frame in targets:
+                raise ValueError("duplicate default frame target")
+            targets[self.robot.tool_frame] = target
+        if set(targets) - set(self.frame_tasks):
+            raise ValueError("frame_targets contains an unregistered tool frame")
+        for value in targets.values():
+            if not isinstance(value, AxialGraspTarget) and not valid_pose(value):
+                raise ValueError(
+                    "target must be a finite rigid transform or AxialGraspTarget"
+                )
         point_tasks = tuple(point_tasks)
         frames = [task.frame for task in point_tasks if isinstance(task, PointTarget)]
         if len(frames) != len(point_tasks):
             raise TypeError("point_tasks must contain PointTarget values")
-        if len(frames) != len(set(frames)) or self.robot.tool_frame in frames:
+        if len(frames) != len(set(frames)) or set(frames) & set(targets):
             raise ValueError("Point tasks must use distinct secondary frames")
-        if not isinstance(target, AxialGraspTarget):
-            if not valid_pose(target):
-                raise ValueError(
-                    "target must be a finite rigid transform or AxialGraspTarget"
-                )
+        if set(frames) - set(self.frame_tasks):
+            raise ValueError("point_tasks contains an unregistered tool frame")
         joint_targets = dict(joint_targets or {})
+        if set(joint_targets) & set(self.held_positions):
+            raise ValueError("joint_targets cannot override captured position holds")
         for name, value in joint_targets.items():
             if name not in self.robot.independent:
                 raise ValueError(f"Unknown independent joint target: {name}")
@@ -300,12 +402,19 @@ class WholeBodyQP:
         config = pink.Configuration(
             robot.model, robot.data, q, copy_data=False, forward_kinematics=False
         )
-        axial_grasp = isinstance(target, AxialGraspTarget)
-        if not axial_grasp:
-            self.task.set_target(target)
+        axial_targets = {
+            frame: value
+            for frame, value in targets.items()
+            if isinstance(value, AxialGraspTarget)
+        }
+        tasks = [self.posture]
+        for frame, value in targets.items():
+            if frame not in axial_targets:
+                task = self.frame_tasks[frame]
+                task.set_target(value)
+                tasks.append(task)
         # Pink's QP variable is displacement. Divide its linear term by dt
         # to express the same objective in velocity, dropping the common dt^2.
-        tasks = [self.posture] if axial_grasp else [self.task, self.posture]
         problem = pink.build_ik(config, tasks, self.dt, limits=[])
         p = np.asarray(problem.P) + self.regularizer
         c = np.asarray(problem.q) / self.dt
@@ -313,21 +422,30 @@ class WholeBodyQP:
             task_p, task_c = task.objective(robot)
             p += task_p
             c += task_c
-        if axial_grasp:
-            tool_pose = robot.pose(robot.tool_frame)
+        axial_rows = []
+        for frame, axial_target in axial_targets.items():
+            tool_pose = robot.pose(frame)
             tool_jacobian = pin.getFrameJacobian(
-                robot.model, robot.data, robot.tool, pin.LOCAL_WORLD_ALIGNED
+                robot.model,
+                robot.data,
+                robot.model.getFrameId(frame),
+                pin.LOCAL_WORLD_ALIGNED,
             ).reshape(6, self.n)
-            grasp_error, grasp_jacobian = target.linearize(tool_pose, tool_jacobian)
+            grasp_error, grasp_jacobian = axial_target.linearize(
+                tool_pose, tool_jacobian
+            )
             # Three grasp-point coordinates and two effective axis directions.
             # Spin about the handle has zero task cost; no orientation is sampled.
             cost = np.array([8.0, 8.0, 8.0, 1.0, 1.0, 1.0])
             weighted_jacobian = cost[:, None] * grasp_jacobian
             desired_error_rate = (
-                4.0 * grasp_error - np.r_[np.zeros(3), target.axis_rate]
+                4.0 * grasp_error - np.r_[np.zeros(3), axial_target.axis_rate]
             )
             p += weighted_jacobian.T @ weighted_jacobian
             c += weighted_jacobian.T @ (cost * desired_error_rate)
+            axial_rows.append(
+                (frame, *axial_target.cone_constraint(tool_pose, tool_jacobian))
+            )
         # Acceleration is a preference in a velocity controller. Making it a
         # hard bound can conflict with a moving-obstacle constraint when the
         # physical joint reaches a stop or contact changes its measured speed.
@@ -467,11 +585,10 @@ class WholeBodyQP:
                 raise ValueError("Non-finite collision Jacobian rows")
             rows.extend(assembled_rows)
         collisions_done = perf_counter()
-        if axial_grasp:
-            derivative, bound = target.cone_constraint(tool_pose, tool_jacobian)
+        for frame, derivative, bound in axial_rows:
             rows.append(derivative)
             bounds.append(bound)
-            row_keys.append(("cone",))
+            row_keys.append(("cone", frame))
         active_rows = len(rows)
         self._ensure_row_capacity(active_rows + self.n)
         a = np.zeros((self.row_capacity, self.n))
@@ -503,6 +620,15 @@ class WholeBodyQP:
                     if requested is None
                     else np.clip(4.0 * (requested - q[joint.idx_q]), lo[v], hi[v])
                 )
+                lo[v], hi[v] = max(lo[v], desired), min(hi[v], desired)
+            if name in self.held_positions:
+                if joint.nq == 1:
+                    error = self.held_positions[name] - q[joint.idx_q]
+                else:
+                    measured = np.arctan2(q[joint.idx_q + 1], q[joint.idx_q])
+                    delta = self.held_positions[name] - measured
+                    error = np.arctan2(np.sin(delta), np.cos(delta))
+                desired = error / self.dt
                 lo[v], hi[v] = max(lo[v], desired), min(hi[v], desired)
         a[-self.n :] = np.eye(self.n)
         lower[-self.n :], upper[-self.n :] = lo, hi

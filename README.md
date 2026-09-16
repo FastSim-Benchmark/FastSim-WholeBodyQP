@@ -95,6 +95,26 @@ optimization variables: higher positive weights discourage their use, without
 setting their speeds to zero. See [API](docs/api.md) for contact permissions,
 arc targets, axial freedom, collision exclusions and execution ownership.
 
+For one native instance across motion modes, set `fixed_workspace=True` with an
+`obstacle_capacity`, then call `configure_motion(joint_motion=..., tool_frame=...)`
+between executions. Joint weights now express SI motion cost independently of
+speed limits; earlier weights normalized by speed need revalidation.
+
+For a fixed multi-EE model, construct `RobotModel(urdf, tool_frames=("left_ee",
+"right_ee"))`; a default `tool_frame` is optional. Pass simultaneous objectives
+with `solver.step(q, obstacles=obstacles, frame_targets={frame: target})`.
+Each target is an `SE3` or `AxialGraspTarget`; all enter one QP. Named frames and
+Pink tasks are registered once. Omitting an EE removes only its goal, not its
+collision geometry. Point-only requests are also supported through `point_tasks`.
+
+`set_held_positions({joint: captured_position})` latches position holds until
+replaced or cleared with `{}`. The velocity constraints preserve that position
+at the next integration step, including shortest-angle correction for continuous
+joints. Holds incompatible with speed or collision bounds are rejected. They
+cannot be overridden by `joint_targets`. With `fixed_workspace=True`, switching
+EE targets, holds and speed settings retains the same OSQP instance and joint
+dimensions. Configure only between executions; the caller owns serialization.
+
 ## Optional second EE target
 
 The single-hand API is unchanged. Add a `PointTarget` to the same QP when another

@@ -1,5 +1,22 @@
 # API 与集成
 
+## 固定多 EE 模型
+
+`RobotModel(urdf, tool_frames=(...))` 注册全部末端，不要求选择主手。可选 `tool_frame`
+为现有位置参数调用指定默认工具。完整 URDF 关节空间和碰撞几何持续保留。
+使用 `WholeBodyQP(..., fixed_workspace=True, obstacle_capacity=N)`，可在目标与约束
+切换期间保持同一原生 OSQP 工作区。
+
+`step(q, obstacles=..., frame_targets={frame: SE3_or_AxialGraspTarget})` 同时指定一个
+或多个已注册末端的目标。`point_tasks` 可对其他已注册末端添加方向自由的位置目标。
+同一末端的重复目标会被拒绝，省略的末端没有笛卡尔目标约束。
+
+`set_held_positions({joint: position})` 替换捕获的运动锁定，先验证再修改。锁定跨
+控制步和 `reset` 保持，`{}` 释放锁定。约束使用 `(held - measured) / dt`，连续关节
+使用最短角差。速度/位置边界或碰撞约束与锁定冲突时返回失败，不放松锁定。
+`joint_targets` 不能覆盖锁定。调用方必须将这些修改及 `configure_motion` 与 `step`
+串行化。速度为硬限制，加速度平滑仍是偏好。
+
 [English](api.md)
 
 ## 职责与生命周期
@@ -41,9 +58,19 @@ G2 示例展示了重力环境下持续积分命令的方法，直接把 `measur
 安全间距，`dt * distance_gain <= 1`。这些检查不构成真实连续时间安全证明。
 
 `JointMotion(speed_limit=0.7, weight=0.02, acceleration_scale=2.0)` 指定速度
-上限、归一化运动代价和加速度平滑尺度。实际速度上限取该值与 URDF 限制的较小者。
+上限、SI 运动代价和加速度平滑尺度。实际速度上限取该值与 URDF 限制的较小者。
 增大底盘权重降低运动偏好，不删除自由度。加速度平滑是代价，不是硬约束；关节限位
 接近增益为 `min(4, 1/dt)`。
+
+运动偏好在 QP 正则项中使用 `diag(weight)`，不随速度限制变化。这替代了旧的
+`weight / speed_limit**2` 归一化方式；此前调好的数值权重需要重新验证。
+`configure_motion(joint_motion=..., tool_frame=...)` 在两次执行之间原位更新参数，
+并重置速度历史和热启动状态。未指定的关节使用 `SolverConfig.default_motion`；
+非法参数保留先前配置。
+
+构造时传入 `fixed_workspace=True` 和明确的 `obstacle_capacity`，一次性分配允许的
+最大约束行数。容量内的更新复用同一个 OSQP 实例，包括活动碰撞行数变化；超容量
+明确拒绝。默认仍使用既有的紧凑容量分桶。
 
 `CollisionPolicy(excluded_frame_pairs=(("frame_a", "frame_b"), ...))` 显式
 排除机器人几何对。核心默认**不排除任何对**；同一帧的多个几何也可明确排除。

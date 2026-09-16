@@ -1,5 +1,26 @@
 # API and integration
 
+## Fixed multi-EE model
+
+`RobotModel(urdf, tool_frames=(...))` registers all end-effectors without selecting
+a primary hand. An optional `tool_frame` supplies the default for existing
+positional target calls. The full URDF coordinate space and collision geometry
+remain loaded. Use `WholeBodyQP(..., fixed_workspace=True, obstacle_capacity=N)`
+to retain the same native OSQP workspace across target and constraint changes.
+
+`step(q, obstacles=..., frame_targets={frame: SE3_or_AxialGraspTarget})` supplies
+simultaneous targets. The mapping can select one or several admitted frames.
+`point_tasks` can target other admitted frames with free orientation. Repeated
+targets for the same frame are rejected; an omitted EE has no Cartesian target.
+
+`set_held_positions({joint: position})` replaces captured motion holds. Values are
+validated before mutation and remain latched across steps and resets; `{}`
+releases them. The constraint uses `(held - measured) / dt`, with shortest-angle
+differences for continuous joints. An incompatible velocity/position or collision
+constraint returns failure rather than relaxing the hold. `joint_targets` cannot
+override a hold. These updates and `configure_motion` must be serialized with
+`step`. Velocity is hard bounded; acceleration smoothing remains a preference.
+
 [中文](api.zh-CN.md)
 
 ## Responsibilities and lifecycle
@@ -53,10 +74,23 @@ activation exceeds clearance, and `dt * distance_gain <= 1`. These checks do
 not establish physical continuous-time safety.
 
 `JointMotion(speed_limit=0.7, weight=0.02, acceleration_scale=2.0)` sets a velocity
-cap, normalized movement cost and acceleration-smoothing scale. The effective
+cap, SI movement cost and acceleration-smoothing scale. The effective
 velocity cap is the minimum of this value and the URDF limit. Higher base weights
 discourage base motion without removing coordinates. Acceleration smoothing is
 a cost, not a hard bound. Joint-limit approach uses `min(4, 1/dt)` as its gain.
+
+Movement preferences use `diag(weight)` in the QP regularizer and do not change
+when speed limits change. This replaces the earlier `weight / speed_limit**2`
+normalization; previously tuned numerical weights require revalidation.
+`configure_motion(joint_motion=..., tool_frame=...)` updates these settings on
+the same solver between executions and resets velocity/warm-start history.
+Unspecified joints use `SolverConfig.default_motion`. Invalid arguments leave
+the previous configuration intact.
+
+Construct with `fixed_workspace=True` and an explicit `obstacle_capacity` to
+allocate the maximum admitted constraint rows once. Updates within that capacity
+reuse the OSQP instance, including changes in active collision rows. Exceeding
+capacity is rejected. The default retains the existing compact capacity buckets.
 
 `CollisionPolicy(excluded_frame_pairs=(("frame_a", "frame_b"), ...))` explicitly
 excludes robot geometry pairs. The core starts with **no exclusions**. Same-frame
