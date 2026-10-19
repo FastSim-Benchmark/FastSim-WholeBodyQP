@@ -7,7 +7,7 @@
 使用 `WholeBodyQP(..., fixed_workspace=True, obstacle_capacity=N)`，可在目标与约束
 切换期间保持同一原生 OSQP 工作区。
 
-`step(q, obstacles=..., frame_targets={frame: SE3_or_AxialGraspTarget})` 同时指定一个
+`step(q, obstacles=..., frame_targets={frame: SE3_or_PoseTarget_or_AxialGraspTarget})` 同时指定一个
 或多个已注册末端的目标。`point_tasks` 可对其他已注册末端添加方向自由的位置目标。
 同一末端的重复目标会被拒绝，省略的末端没有笛卡尔目标约束。
 
@@ -108,8 +108,44 @@ result = solver.step(q, grasp, obstacles)
 完整 SE3 目标由 Pink 组装末端位姿及关节姿态代价。axial 目标使用三维抓握点、两个
 有效轴对齐方向及硬倾斜锥约束。绕把手轴的转动不受抓握任务直接约束，但仍受姿态、
 运动偏好和碰撞影响。轴具有方向，反向轴不被视为等价目标。`axis_rate` 表示单位
-把手轴在世界坐标中的时间导数，默认为零；该字段不提供抓握点平移前馈。
+把手轴在世界坐标中的时间导数，默认为零；可选的 `point_velocity` 单独提供目标接触点速度前馈。
 G2 示例通过略超前于实测门角度的目标推动开门。
+
+## 移动位姿与接触点参考
+
+0.2.2 版本在 `step` 原本接受裸 `SE3` 的位置接受
+`PoseTarget(pose, twist=np.zeros(6))`，也包括 `frame_targets`。输入会复制并要求有限，
+位姿须为合法刚体变换。速度顺序为 `[线速度x, 线速度y, 线速度z, 角速度x, 角速度y, 角速度z]`，
+单位分别为米／秒与弧度／秒，在与位姿相同的共同模型坐标中表达。线速度对应
+**目标位姿原点**，不是模型原点。例如：
+
+```python
+from fastsim_wholebody_qp import PoseTarget
+
+target = PoseTarget(path.pose(angle), path.twist(angle, angular_rate))
+result = solver.step(q, target, obstacles)
+```
+
+位姿与速度必须描述同一个参考。它们是软最小二乘请求，不是末端硬速度、严格／零空间
+任务优先级、执行器命令或未来实测状态。原位置、速度、碰撞、捕获锁定及轴向锥形约束
+的硬界保持不变；没有新增积分、调度、接触或进展语义。
+
+现有 Pink 误差为 `e = log(C.inverse() * D)`，`C` 为当前位姿，`D` 为目标位姿；
+对机器人的雅可比为 `J = -Jlog6(D.inverse() * C) * J_body`。目标原点速度只经
+`diag(R_D.T, R_D.T)` 旋转为目标局部坐标，再得到目标对误差导数的贡献
+`b = Jlog6(C.inverse() * D) * twist_body`。速度 QP 的线性项增加 `J.T * W**2 * b`，
+反馈、Hessian 与原依赖误差的 LM 阻尼均保持不变。完整逆 SE3 adjoint 会再次偏移
+已经由输入线速度明确指定的原点。裸 `SE3` 与零 twist 的 `PoseTarget` 走原数值路径。
+
+`AxialGraspTarget` 在 `axis_rate` 后追加 `point_velocity=np.zeros(3)`，原位置参数仍然
+有效。它是与 `point` 相同模型坐标中的目标点导数；`axis_rate` 仍是单位目标轴的导数，
+不是角速度。原残差率使用 `4*error - concatenate(point_velocity, axis_rate)`。
+对于偏离位姿原点的接触点，输入 `v_point = v_origin + omega × (R * local_point)`。
+原零点速度前馈与 `PointTarget.velocity` 保持各自数值路径。
+
+共同模型坐标转换由调用方负责。固定坐标变换仅旋转两部分速度，不把坐标平移叠加到
+目标原点速度；移动模型坐标还需要相对基准速度项，仅有其位姿不能确定该导数。
+不能推测缺失速度，也不能将已有位姿超前量产生的速度再叠加一次。
 
 `joint_targets={"finger_leader": position_or_None}` 加入关节速度等式：向指定
 位置闭合，或在物理接触后保持零速度。仅支持标量位置关节，不代表接触力模型。

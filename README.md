@@ -103,9 +103,18 @@ speed limits; earlier weights normalized by speed need revalidation.
 For a fixed multi-EE model, construct `RobotModel(urdf, tool_frames=("left_ee",
 "right_ee"))`; a default `tool_frame` is optional. Pass simultaneous objectives
 with `solver.step(q, obstacles=obstacles, frame_targets={frame: target})`.
-Each target is an `SE3` or `AxialGraspTarget`; all enter one QP. Named frames and
+Each target is an `SE3`, `PoseTarget` or `AxialGraspTarget`; all enter one QP. Named frames and
 Pink tasks are registered once. Omitting an EE removes only its goal, not its
 collision geometry. Point-only requests are also supported through `point_tasks`.
+
+Version 0.2.2 adds optional velocity feedforward: `PoseTarget(pose, twist)` uses
+linear/angular velocity at the target pose origin in the same model frame as
+the pose; `AxialGraspTarget.point_velocity` is the target contact-point velocity.
+Both default to zero. Bare `SE3`, existing axial calls and `PointTarget.velocity`
+keep their previous numerical behavior. These remain weighted tracking tasks;
+collision, captured holds and joint bounds keep their original priority. See
+[target derivatives](docs/api.md#moving-pose-and-contact-point-references) for
+coordinate conversion and the distinction from strict task hierarchy.
 
 `set_held_positions({joint: captured_position})` latches position holds until
 replaced or cleared with `{}`. The velocity constraints preserve that position

@@ -8,7 +8,7 @@ positional target calls. The full URDF coordinate space and collision geometry
 remain loaded. Use `WholeBodyQP(..., fixed_workspace=True, obstacle_capacity=N)`
 to retain the same native OSQP workspace across target and constraint changes.
 
-`step(q, obstacles=..., frame_targets={frame: SE3_or_AxialGraspTarget})` supplies
+`step(q, obstacles=..., frame_targets={frame: SE3_or_PoseTarget_or_AxialGraspTarget})` supplies
 simultaneous targets. The mapping can select one or several admitted frames.
 `point_tasks` can target other admitted frames with free orientation. Repeated
 targets for the same frame are rejected; an omitted EE has no Cartesian target.
@@ -134,8 +134,55 @@ directions and a hard tilt-cone inequality. Spin about the handle is task-free,
 but posture, motion and collision terms still affect its allocation. The axis
 is directed, so a reversed axis is not an equivalent target. `axis_rate` is the
 world time derivative of the unit handle axis; its default is zero. The optional
-field does not supply a moving contact-point feedforward. The G2 scene uses a
+`point_velocity` separately supplies target contact-point feedforward. The G2 scene uses a
 small angular lookahead from measured door angle to drive opening.
+
+## Moving pose and contact-point references
+
+Version 0.2.2 accepts `PoseTarget(pose, twist=np.zeros(6))` wherever `step` accepts
+a bare `SE3`, including `frame_targets`. Inputs are copied and must be finite;
+the pose must be a proper rigid transform. Twist coordinates are
+`[linear_x, linear_y, linear_z, angular_x, angular_y, angular_z]`, in metres per
+second and radians per second, expressed in the same common model frame as the
+pose. Linear velocity is evaluated at the **target pose origin**, not the model
+origin. For example:
+
+```python
+from fastsim_wholebody_qp import PoseTarget
+
+target = PoseTarget(path.pose(angle), path.twist(angle, angular_rate))
+result = solver.step(q, target, obstacles)
+```
+
+The supplied pose and velocity must describe the same reference. They are soft
+least-squares requests, not hard endpoint velocities, strict/nullspace task
+priorities, actuator commands or future observations. Position, velocity,
+collision, captured-hold and axial-cone constraints keep their existing bounds.
+No new integration, scheduling, contact or progress semantics are added.
+
+The existing Pink error is `e = log(C.inverse() * D)`, with current pose `C`
+and target pose `D`. Its robot Jacobian is
+`J = -Jlog6(D.inverse() * C) * J_body`. Convert the target-origin twist only by
+`diag(R_D.T, R_D.T)` to obtain its target-body coordinates, then compute its
+error contribution `b = Jlog6(C.inverse() * D) * twist_body`. The objective adds
+`J.T * W**2 * b` to the velocity QP's linear term. Feedback, the Hessian and the
+existing error-dependent LM damping remain unchanged. A full inverse-SE3 adjoint
+would shift an origin already accounted for by the supplied linear velocity.
+Bare `SE3` and `PoseTarget` with zero twist use the original numerical path.
+
+`AxialGraspTarget` appends `point_velocity=np.zeros(3)` after `axis_rate`, keeping
+existing positional arguments valid. It is the derivative of `point` in the
+same model frame; `axis_rate` still means the derivative of the unit target axis,
+not angular velocity. The original residual rate uses
+`4*error - concatenate(point_velocity, axis_rate)`. For a point offset from a
+pose origin, supply `v_point = v_origin + omega × (R * local_point)`. Existing
+zero point feedforward and `PointTarget.velocity` keep their numerical paths.
+
+The caller owns conversion into this common model frame. A fixed change of
+coordinates rotates both velocity parts, without adding the frame translation
+to a target-origin twist. A moving model frame also requires the relative
+frame-velocity terms; its pose alone does not provide that derivative. Do not
+infer a missing velocity or add a pose-lookahead velocity a second time.
 
 `joint_targets={"finger_leader": position_or_None}` adds a joint velocity equality
 to close toward a position or hold zero velocity after physical contact. It

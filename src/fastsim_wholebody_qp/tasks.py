@@ -3,6 +3,41 @@
 from dataclasses import dataclass, field
 
 import numpy as np
+import pinocchio as pin
+
+from .model import valid_pose
+
+
+@dataclass
+class PoseTarget:
+    """Track a pose and its velocity in the solver's common model frame.
+
+    ``twist`` orders linear then angular coordinates. Its linear part is the
+    velocity of the target pose's origin, rather than the model-frame origin.
+    It is a reference derivative, not a hard constraint or a task priority.
+    """
+
+    pose: pin.SE3
+    twist: np.ndarray = field(default_factory=lambda: np.zeros(6))
+
+    def __post_init__(self):
+        if not valid_pose(self.pose):
+            raise ValueError("PoseTarget pose must be a finite rigid transform")
+        twist = np.asarray(self.twist, dtype=float)
+        if twist.shape != (6,) or not np.all(np.isfinite(twist)):
+            raise ValueError("PoseTarget twist must be a finite 6-vector")
+        self.pose = self.pose.copy()
+        self.twist = twist.copy()
+
+    def _error_rate(self, current_pose):
+        """Target contribution to d log(current.inverse() * target) / dt."""
+        target_body_twist = np.r_[
+            self.pose.rotation.T @ self.twist[:3],
+            self.pose.rotation.T @ self.twist[3:],
+        ]
+        # The supplied linear velocity is already at the target origin. A
+        # full inverse SE3 adjoint here would shift that origin a second time.
+        return pin.Jlog6(current_pose.actInv(self.pose)) @ target_body_twist
 
 
 @dataclass

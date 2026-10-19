@@ -8,15 +8,29 @@ import pinocchio as pin
 
 @dataclass
 class AxialGraspTarget:
+    """Point/axis reference in the solver's common model frame.
+
+    ``point_velocity`` differentiates ``point``; ``axis_rate`` differentiates
+    the unit ``axis`` and is not an angular velocity. Both default to zero.
+    """
+
     point: np.ndarray
     axis: np.ndarray
     tool_point: np.ndarray
     tool_axis: np.ndarray
     max_tilt: float = np.deg2rad(15.0)
     axis_rate: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    point_velocity: np.ndarray = field(default_factory=lambda: np.zeros(3))
 
     def __post_init__(self):
-        for name in ("point", "axis", "tool_point", "tool_axis", "axis_rate"):
+        for name in (
+            "point",
+            "axis",
+            "tool_point",
+            "tool_axis",
+            "axis_rate",
+            "point_velocity",
+        ):
             value = np.asarray(getattr(self, name), dtype=float)
             if value.shape != (3,) or not np.all(np.isfinite(value)):
                 raise ValueError(f"{name} must be a finite 3-vector")

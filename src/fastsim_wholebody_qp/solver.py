@@ -17,7 +17,7 @@ from .collision_math import collision_math
 from .config import SolverConfig
 from .grasp import AxialGraspTarget
 from .model import RobotModel, distance, valid_pose
-from .tasks import PointTarget
+from .tasks import PointTarget, PoseTarget
 
 
 @dataclass
@@ -337,8 +337,9 @@ class WholeBodyQP:
         joint_targets maps scalar independent joints to position targets. None
         requests zero velocity for a contact-held joint. It does not apply force.
         point_tasks adds simultaneous orientation-free tasks on other frames.
-        frame_targets maps admitted frames to simultaneous SE3/AxialGraspTarget
-        goals. Omitted frames are free; no default tool is needed for this form.
+        frame_targets maps admitted frames to simultaneous SE3, PoseTarget or
+        AxialGraspTarget goals. Omitted frames are free; no default tool is
+        needed for this form. Feedforward remains a soft tracking objective.
         Avoidance can be disabled explicitly for simulation negative controls.
         """
         if self._closed:
@@ -361,9 +362,25 @@ class WholeBodyQP:
         if set(targets) - set(self.frame_tasks):
             raise ValueError("frame_targets contains an unregistered tool frame")
         for value in targets.values():
-            if not isinstance(value, AxialGraspTarget) and not valid_pose(value):
+            if isinstance(value, PoseTarget):
+                if (
+                    not valid_pose(value.pose)
+                    or np.shape(value.twist) != (6,)
+                    or not np.all(np.isfinite(value.twist))
+                ):
+                    raise ValueError(
+                        "PoseTarget requires a finite rigid transform and 6-vector twist"
+                    )
+            elif isinstance(value, AxialGraspTarget):
+                if np.shape(value.point_velocity) != (3,) or not np.all(
+                    np.isfinite(value.point_velocity)
+                ):
+                    raise ValueError(
+                        "AxialGraspTarget point_velocity must be a finite 3-vector"
+                    )
+            elif not valid_pose(value):
                 raise ValueError(
-                    "target must be a finite rigid transform or AxialGraspTarget"
+                    "target must be a finite rigid transform, PoseTarget or AxialGraspTarget"
                 )
         point_tasks = tuple(point_tasks)
         frames = [task.frame for task in point_tasks if isinstance(task, PointTarget)]
@@ -411,13 +428,22 @@ class WholeBodyQP:
         for frame, value in targets.items():
             if frame not in axial_targets:
                 task = self.frame_tasks[frame]
-                task.set_target(value)
+                task.set_target(value.pose if isinstance(value, PoseTarget) else value)
                 tasks.append(task)
         # Pink's QP variable is displacement. Divide its linear term by dt
         # to express the same objective in velocity, dropping the common dt^2.
         problem = pink.build_ik(config, tasks, self.dt, limits=[])
         p = np.asarray(problem.P) + self.regularizer
         c = np.asarray(problem.q) / self.dt
+        for frame, value in targets.items():
+            if isinstance(value, PoseTarget) and np.any(value.twist):
+                task = self.frame_tasks[frame]
+                # Pink's Jacobian differentiates local log(current^-1*target).
+                # Keep its original feedback, Hessian and LM damping, adding
+                # only the moving target's contribution to that error rate.
+                jacobian = task.compute_jacobian(config)
+                error_rate = value._error_rate(robot.pose(frame))
+                c += jacobian.T @ (np.asarray(task.cost) ** 2 * error_rate)
         for task in point_tasks:
             task_p, task_c = task.objective(robot)
             p += task_p
@@ -441,6 +467,8 @@ class WholeBodyQP:
             desired_error_rate = (
                 4.0 * grasp_error - np.r_[np.zeros(3), axial_target.axis_rate]
             )
+            if np.any(axial_target.point_velocity):
+                desired_error_rate[:3] -= axial_target.point_velocity
             p += weighted_jacobian.T @ weighted_jacobian
             c += weighted_jacobian.T @ (cost * desired_error_rate)
             axial_rows.append(
@@ -603,15 +631,14 @@ class WholeBodyQP:
             joint = robot.model.joints[robot.model.getJointId(name)]
             v = joint.idx_v
             if joint.nq == 1:
-                # One-step bounds plus a gradual approach to the joint limit.
+                # Keep the gradual approach inside the interval, but require
+                # an outside capture to return within the next Euler step.
                 qi = joint.idx_q
                 limit_gain = min(4.0, 1.0 / self.dt)
-                lo[v] = max(
-                    lo[v], limit_gain * (robot.model.lowerPositionLimit[qi] - q[qi])
-                )
-                hi[v] = min(
-                    hi[v], limit_gain * (robot.model.upperPositionLimit[qi] - q[qi])
-                )
+                lower_delta = robot.model.lowerPositionLimit[qi] - q[qi]
+                upper_delta = robot.model.upperPositionLimit[qi] - q[qi]
+                lo[v] = max(lo[v], limit_gain * lower_delta, lower_delta / self.dt)
+                hi[v] = min(hi[v], limit_gain * upper_delta, upper_delta / self.dt)
             if name in joint_targets and lo[v] <= hi[v]:
                 requested = joint_targets[name]
                 # A grasped finger is held by contact, not a free closing axis.

@@ -10,6 +10,20 @@ rejects undefined contact normals, infeasibility, unsuccessful OSQP status,
 nonfinite solutions and excessive assembled-constraint residuals. A contact
 permission applies only to the named robot link and obstacle instance.
 
+For a scalar joint with model interval `[lower, upper]`, the velocity bounds
+intersect the speed limit, the existing gradual limit approach with gain
+`min(4, 1/dt)`, and the one-step Euler interval
+`(lower - q)/dt <= qdot <= (upper - q)/dt`. Inside the model interval this
+preserves the existing gradual approach exactly. An observation already outside
+requires recovery into the interval in that modeled step, rather than only an
+asymptotic approach. If speed, held-position or collision constraints prevent
+that recovery, the solver returns failure; it does not clip the measurement or
+the solved velocity. Continuous joints keep their existing semantics. The
+unchanged assembled-constraint residual tolerance still applies. These modeled
+endpoint inequalities do not guarantee physical tracking, intersample bounds,
+or that an outside physical observation is safe to execute from; the caller
+retains admission and execution responsibility.
+
 In an ideal continuous system, if `h=d-safe_distance` is differentiable, starts
 nonnegative, and `h_dot >= -gain*h` remains feasible and exactly enforced for all
 time, then `h(t) >= exp(-gain*t)*h(0)`. This conditional invariance argument does

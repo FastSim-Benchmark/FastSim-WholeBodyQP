@@ -3,8 +3,14 @@
 固定多末端模型可使用 `RobotModel(urdf, tool_frames=("left_ee", "right_ee"))` 构造，
 不必指定默认 `tool_frame`。通过
 `solver.step(q, obstacles=obstacles, frame_targets={frame: target})` 同时约束一个或
-多个末端；目标为 `SE3` 或 `AxialGraspTarget`，也可只使用 `point_tasks` 位置目标。
+多个末端；目标为 `SE3`、`PoseTarget` 或 `AxialGraspTarget`，也可只使用 `point_tasks` 位置目标。
 末端及 Pink 目标对象只注册一次。未指定目标的手臂仍保留碰撞几何。
+
+0.2.2 版本新增可选速度前馈：`PoseTarget(pose, twist)` 的线／角速度在与位姿相同的
+模型坐标中表达，线速度对应目标位姿原点；`AxialGraspTarget.point_velocity` 对应目标
+接触点速度。两者默认均为零；裸 `SE3`、原轴向目标调用与 `PointTarget.velocity`
+保持原数值行为。它们仍是加权跟踪任务，碰撞、捕获锁定与关节硬界保留原优先级。
+[目标导数](docs/api.zh-CN.md#移动位姿与接触点参考)说明坐标转换及其与严格任务层级的区别。
 
 `set_held_positions({joint: captured_position})` 保持捕获位置，直到显式替换或用 `{}`
 释放。速度约束使下一积分步保持该位置，连续关节使用最短角差修正。锁定与速度或
