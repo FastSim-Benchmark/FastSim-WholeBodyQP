@@ -1,6 +1,7 @@
 """Asset-free public API, configuration, solver and safety-boundary regressions."""
 
 import importlib
+import json
 import sys
 
 import coal
@@ -95,7 +96,7 @@ def test_moving_obstacle_requires_retreat_and_excludes_only_allowed_pair(tiny_ro
     assert sum(result.velocity) <= -0.08 + 1e-4
 
 
-def test_unavoidable_moving_obstacle_is_rejected(tiny_robot):
+def test_unavoidable_moving_obstacle_is_rejected(tiny_robot, caplog):
     obstacle = Obstacle(
         "fast_panel",
         coal.Box(0.1, 0.1, 0.1),
@@ -107,6 +108,22 @@ def test_unavoidable_moving_obstacle_is_rejected(tiny_robot):
     )
     assert result.velocity is None
     assert "infeasible" in result.status
+    (record,) = [
+        r for r in caplog.records if r.getMessage().startswith("QP_REJECTION ")
+    ]
+    diagnostic = json.loads(record.getMessage().removeprefix("QP_REJECTION "))
+    assert diagnostic["individual_conflict_count"] == 1
+    (conflict,) = diagnostic["largest_conflicts"]
+    assert conflict["constraint"][0] == "world"
+    assert conflict["constraint"][2] == "fast_panel"
+    assert conflict["deficit"] > 9
+    assert conflict["obstacle_normal_velocity_m_s"] == pytest.approx(10.0)
+    assert conflict["distance_m"] == pytest.approx(0.02)
+    assert conflict["safe_distance_m"] == pytest.approx(0.015)
+    assert conflict["clearance_correction_m_s"] == pytest.approx(-0.02)
+    assert conflict["required_lower"] == pytest.approx(
+        conflict["obstacle_normal_velocity_m_s"] + conflict["clearance_correction_m_s"]
+    )
 
 
 @pytest.mark.parametrize("position", [2.0, 1.01])

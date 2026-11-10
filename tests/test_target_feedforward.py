@@ -154,7 +154,7 @@ def test_qp_pose_feedforward_linear_term_matches_two_independent_derivatives(
             minus = pose_error(robot.pose("tool"), target)
             columns.append((plus - minus) / (2 * eps))
         derivative = np.column_stack(columns)
-        cost = np.array([8.0, 8.0, 8.0, 2.0, 2.0, 2.0])
+        cost = np.array([8.0, 8.0, 8.0, 4.0, 4.0, 4.0])
         expected = derivative.T @ (cost**2 * reference_rate)
         np.testing.assert_array_equal(
             moving.last_problem["P"], legacy.last_problem["P"]

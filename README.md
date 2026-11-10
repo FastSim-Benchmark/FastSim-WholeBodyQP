@@ -1,5 +1,20 @@
 # FastSim WholeBodyQP
 
+The current local pose-tracking experiment raises the frame orientation cost
+from 2 to 4, retaining position cost 8 and all hard constraints. This changes
+the translation/rotation tradeoff for every frame pose target, including moving
+pose targets; it does not affect axial-grasp or point-only objectives. It needs
+new physical qualification and does not inherit prior door success rates.
+
+Rejected OSQP steps emit a `QP_REJECTION` warning with iteration count and up to
+eight individual constraints whose required lower bound exceeds the maximum
+attainable within the current joint velocity bounds. Collision rows identify
+their geometry pair, measured distance, safe distance, and the obstacle normal
+velocity and clearance-correction contributions to the lower bound.
+No individual conflicts does not prove feasibility: rows
+can conflict jointly. These diagnostics do not relax bounds or accept rejected
+solutions; the closest geometry pair alone does not identify the cause.
+
 [中文](README.zh-CN.md) · [API and integration](docs/api.md) · [Safety limits](docs/safety.md) · [G2 validation](docs/validation.md)
 
 A standalone CPU whole-body velocity QP built with Pinocchio, Coal, Pink and

@@ -4,6 +4,8 @@ Pinocchio/Pink build task derivatives, Coal provides convex distance witnesses,
 and a persistent OSQP workspace solves one step. There is no simulator access.
 """
 
+import json
+import logging
 from dataclasses import dataclass, field
 from time import perf_counter
 
@@ -13,6 +15,7 @@ import pink
 import pinocchio as pin
 from scipy import sparse
 
+from ._rejection import box_conflicts
 from .collision_math import collision_math
 from .config import SolverConfig
 from .grasp import AxialGraspTarget
@@ -102,7 +105,7 @@ class WholeBodyQP:
             frame: pink.FrameTask(
                 frame,
                 position_cost=8.0,
-                orientation_cost=2.0,
+                orientation_cost=4.0,
                 gain=4.0 * dt,
                 lm_damping=1e-4,
             )
@@ -482,6 +485,7 @@ class WholeBodyQP:
         p += np.diag(smooth)
         c -= smooth * self.previous
         rows, bounds, row_keys = [], [], []
+        collision_details = {}
         minimum = np.inf
         closest = None
         distances = {"self": np.inf}
@@ -534,6 +538,14 @@ class WholeBodyQP:
                 bounds.append(
                     motion - self.config.distance_gain * (d - self.safe_distance)
                 )
+                collision_details[len(row_keys)] = {
+                    "distance_m": float(d),
+                    "safe_distance_m": float(self.safe_distance),
+                    "obstacle_normal_velocity_m_s": float(motion),
+                    "clearance_correction_m_s": float(
+                        -self.config.distance_gain * (d - self.safe_distance)
+                    ),
+                }
                 row_keys.append(
                     ("self", i, other_i) if other_i is not None else ("world", i, name)
                 )
@@ -702,6 +714,37 @@ class WholeBodyQP:
             or result.x is None
             or not np.all(np.isfinite(result.x))
         ):
+            labels = []
+            for key in row_keys:
+                if key[0] == "world":
+                    labels.append(
+                        (key[0], robot.geometry.geometryObjects[key[1]].name, key[2])
+                    )
+                elif key[0] == "self":
+                    labels.append(
+                        (
+                            key[0],
+                            robot.geometry.geometryObjects[key[1]].name,
+                            robot.geometry.geometryObjects[key[2]].name,
+                        )
+                    )
+                else:
+                    labels.append(key)
+            diagnostics = box_conflicts(
+                a[:active_rows], lower[:active_rows], lo, hi, labels
+            )
+            for conflict in diagnostics["largest_conflicts"]:
+                conflict.update(collision_details.get(conflict["row"], {}))
+            logging.getLogger(__name__).warning(
+                "QP_REJECTION %s",
+                json.dumps(
+                    {
+                        "status": result.info.status,
+                        "iterations": result.info.iter,
+                        **diagnostics,
+                    }
+                ),
+            )
             return StepResult(
                 None,
                 result.info.status,
